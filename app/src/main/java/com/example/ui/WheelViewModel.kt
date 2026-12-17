@@ -1,11 +1,13 @@
 package com.example.ui
 
+import android.content.Context
 import android.util.Log
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.ai.AiForecastState
+import com.example.ai.AstraTacticianState
 import com.example.ai.GeminiPredictorRepository
+import com.example.ai.GeminiSpinForecast
 import com.example.data.WheelRepository
 import com.example.data.WheelSessionSummary
 import com.example.engine.CalibrationMode
@@ -20,17 +22,21 @@ import com.example.engine.WheelType
 import com.example.watcher.PhysicsTelemetrySnapshot
 import com.example.watcher.ScanRegionPreset
 import com.example.watcher.ScreenWatcherBus
+import com.example.watcher.TableTiltEstimator
 import com.example.watcher.WatcherConfig
 import com.example.watcher.WatcherDetectionMode
 import com.example.watcher.WatcherRuntimeState
+import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -65,13 +71,51 @@ data class WheelUiState(
   val isNumberPadOpen: Boolean = false,
   val inspectedPocket: PocketPrediction? = null,
   val isLoading: Boolean = true,
+  val cloudErrorMessage: String? = null,
   val watcherState: WatcherRuntimeState = WatcherRuntimeState(),
   val watcherConfig: WatcherConfig = WatcherConfig(),
   val aiForecastState: AiForecastState = AiForecastState.Idle,
+  val astraTacticianState: AstraTacticianState = AstraTacticianState.Idle,
   val physics: PhysicsTelemetrySnapshot = PhysicsTelemetrySnapshot(),
 )
 
-class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
+class AstraAiClient(context: Context) {
+  private val appContext = context.applicationContext
+
+  suspend fun predictNextSpin(
+    snapshot: PredictionSnapshot,
+    recentSpins: List<SpinObservation>,
+    physics: PhysicsTelemetrySnapshot,
+  ): GeminiSpinForecast =
+    GeminiPredictorRepository.predictNextSpin(
+      context = appContext,
+      snapshot = snapshot,
+      recentSpins = recentSpins,
+      physics = physics,
+    )
+
+  fun askAstraTacticianStream(
+    question: String,
+    snapshot: PredictionSnapshot,
+    recentSpins: List<SpinObservation>,
+    physics: PhysicsTelemetrySnapshot,
+    currentForecast: GeminiSpinForecast?,
+  ): Flow<String> =
+    GeminiPredictorRepository.askAstraTacticianStream(
+      context = appContext,
+      question = question,
+      snapshot = snapshot,
+      recentSpins = recentSpins,
+      physics = physics,
+      currentForecast = currentForecast,
+    )
+}
+
+class WheelViewModel(
+  private val repository: WheelRepository,
+  private val currentUserId: String,
+  private val aiClient: AstraAiClient,
+) : ViewModel() {
 
   private val selectedTab = MutableStateFlow(AppTab.DASHBOARD)
   private val activeDirection = MutableStateFlow(SpinDirection.CW)
@@ -79,21 +123,40 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
   private val isNumberPadOpen = MutableStateFlow(false)
   private val inspectedPocketId = MutableStateFlow<Int?>(null)
   private val isInitialized = MutableStateFlow(false)
+  private val cloudErrorMessage = MutableStateFlow<String?>(null)
+  private val astraTacticianState = MutableStateFlow<AstraTacticianState>(AstraTacticianState.Idle)
 
   private var liveTickerJob: Job? = null
 
   init {
     viewModelScope.launch {
-      repository.ensureActiveSession()
+      repository.ensureActiveSession().onFailure { err ->
+        cloudErrorMessage.value = err.localizedMessage ?: "Failed to sync Firestore sessions."
+      }
       isInitialized.value = true
     }
   }
 
+  private fun <T> Flow<T>.captureFirestoreStreamErrors(
+    fallbackValue: T,
+    streamLabel: String,
+  ): Flow<T> = catch { error ->
+    val firestoreError =
+      generateSequence(error) { it.cause }
+        .filterIsInstance<FirebaseFirestoreException>()
+        .firstOrNull()
+    if (firestoreError == null && error is CancellationException) throw error
+    val rootError = firestoreError ?: error
+    Log.w(TAG, "Error observing $streamLabel", rootError)
+    cloudErrorMessage.value = rootError.localizedMessage ?: "Failed to sync $streamLabel."
+    emit(fallbackValue)
+  }
+
   private val telemetryBundle =
     combine(
-      repository.sessions,
-      repository.activeSession,
-      repository.activeSpins,
+      repository.observeSessions(currentUserId).captureFirestoreStreamErrors(emptyList(), "sessions"),
+      repository.observeActiveSession(currentUserId).captureFirestoreStreamErrors(null, "active session"),
+      repository.observeActiveSpins(currentUserId).captureFirestoreStreamErrors(emptyList(), "spin log"),
       activeDirection,
       liveReaderState,
     ) { sessions, active, spins, dir, live ->
@@ -116,13 +179,21 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
       isNumberPadOpen,
       inspectedPocketId,
       isInitialized,
-      watcherBundle,
-    ) { tab, padOpen, inspectedId, initialized, wb ->
-      UiControlsBundle(tab, padOpen, inspectedId, initialized, wb.state, wb.config, wb.aiState, wb.physics)
+      astraTacticianState,
+      cloudErrorMessage,
+    ) { values ->
+      UiControlsBundle(
+        tab = values[0] as AppTab,
+        isNumberPadOpen = values[1] as Boolean,
+        inspectedPocketId = values[2] as Int?,
+        isInitialized = values[3] as Boolean,
+        astraTacticianState = values[4] as AstraTacticianState,
+        cloudError = values[5] as String?,
+      )
     }
 
   val uiState: StateFlow<WheelUiState> =
-    combine(telemetryBundle, uiControlsBundle) { bundle, controls ->
+    combine(telemetryBundle, uiControlsBundle, watcherBundle) { bundle, controls, wb ->
       val wheelType = bundle.activeSession?.wheelType ?: WheelType.EUROPEAN
       val snapshot =
         withContext(Dispatchers.Default) {
@@ -135,6 +206,18 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
           )
         }
       ScreenWatcherBus.publishPrediction(snapshot)
+      val curPhy = wb.physics
+      val effectivePhysics =
+        if (!curPhy.isSpinInMotion) {
+          val tilt = TableTiltEstimator.inferFromWheelDistribution(snapshot)
+          curPhy.copy(
+            tableTiltDeg = tilt.tiltDeg,
+            tableTiltAzimuthDeg = tilt.azimuthDeg,
+            tableTiltSummary = tilt.summary,
+          )
+        } else {
+          curPhy
+        }
       val inspected =
         controls.inspectedPocketId?.let { id ->
           snapshot.pocketPredictionsByIndex.firstOrNull { it.pocket.pocketId == id }
@@ -150,16 +233,22 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
         isNumberPadOpen = controls.isNumberPadOpen,
         inspectedPocket = inspected,
         isLoading = !controls.isInitialized,
-        watcherState = controls.watcherState,
-        watcherConfig = controls.watcherConfig,
-        aiForecastState = controls.aiForecastState,
-        physics = controls.physics,
+        cloudErrorMessage = controls.cloudError,
+        watcherState = wb.state,
+        watcherConfig = wb.config,
+        aiForecastState = wb.aiState,
+        astraTacticianState = controls.astraTacticianState,
+        physics = effectivePhysics,
       )
     }.stateIn(
       scope = viewModelScope,
-      started = SharingStarted.WhileSubscribed(5000),
+      started = SharingStarted.WhileSubscribed(5000L),
       initialValue = WheelUiState(),
     )
+
+  fun dismissCloudError() {
+    cloudErrorMessage.value = null
+  }
 
   fun selectTab(tab: AppTab) {
     selectedTab.value = tab
@@ -192,53 +281,81 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
         direction = dir,
         wheelRpm = live?.wheelRpm,
         ballLapMs = live?.let { 60_000.0 / it.ballRpm },
-      )
+      ).onFailure { err ->
+        cloudErrorMessage.value = err.localizedMessage ?: "Failed to save spin to cloud."
+      }
     }
   }
 
   fun undoLastSpin() {
     val sessionId = uiState.value.activeSession?.id ?: return
-    viewModelScope.launch { repository.undoLastSpin(sessionId) }
+    viewModelScope.launch {
+      repository.undoLastSpin(sessionId).onFailure { err ->
+        cloudErrorMessage.value = err.localizedMessage ?: "Failed to undo spin."
+      }
+    }
   }
 
   fun clearActiveSessionSpins() {
     val sessionId = uiState.value.activeSession?.id ?: return
-    viewModelScope.launch { repository.clearSpins(sessionId) }
+    viewModelScope.launch {
+      repository.clearSpins(sessionId).onFailure { err ->
+        cloudErrorMessage.value = err.localizedMessage ?: "Failed to clear spins."
+      }
+    }
   }
 
   fun setWheelType(wheelType: WheelType) {
     val sessionId = uiState.value.activeSession?.id ?: return
-    viewModelScope.launch { repository.updateActiveWheelType(sessionId, wheelType) }
+    viewModelScope.launch {
+      repository.updateActiveWheelType(sessionId, wheelType).onFailure { err ->
+        cloudErrorMessage.value = err.localizedMessage ?: "Failed to update wheel type."
+      }
+    }
   }
 
   fun createSession(name: String, wheelType: WheelType) {
     viewModelScope.launch {
       repository.createSession(name, wheelType)
-      selectedTab.value = AppTab.DASHBOARD
+        .onSuccess { selectedTab.value = AppTab.DASHBOARD }
+        .onFailure { err ->
+          cloudErrorMessage.value = err.localizedMessage ?: "Failed to create cloud session."
+        }
     }
   }
 
-  fun selectSession(sessionId: Long) {
+  fun selectSession(sessionId: String) {
     viewModelScope.launch {
       repository.selectSession(sessionId)
-      selectedTab.value = AppTab.DASHBOARD
+        .onSuccess { selectedTab.value = AppTab.DASHBOARD }
+        .onFailure { err ->
+          cloudErrorMessage.value = err.localizedMessage ?: "Failed to switch session."
+        }
     }
   }
 
-  fun deleteSession(sessionId: Long) {
-    viewModelScope.launch { repository.deleteSession(sessionId) }
+  fun deleteSession(sessionId: String) {
+    viewModelScope.launch {
+      repository.deleteSession(sessionId).onFailure { err ->
+        cloudErrorMessage.value = err.localizedMessage ?: "Failed to delete session."
+      }
+    }
   }
 
   fun runCalibrationTest(wheelType: WheelType, mode: CalibrationMode) {
     viewModelScope.launch {
       repository.createCalibrationTestSession(wheelType, mode, spinCount = 90)
-      selectedTab.value = AppTab.DASHBOARD
+        .onSuccess { selectedTab.value = AppTab.DASHBOARD }
+        .onFailure { err ->
+          cloudErrorMessage.value = err.localizedMessage ?: "Failed to create calibration session."
+        }
     }
   }
 
-  // --- Gemini AI Next-Spin Forecast ---
+  // --- Astra AI Next-Spin Forecast & Tactician Q&A ---
 
   private var aiJob: Job? = null
+  private var tacticianJob: Job? = null
 
   fun requestAiForecast() {
     if (aiJob?.isActive == true) return
@@ -248,26 +365,70 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
         ScreenWatcherBus.publishAiState(AiForecastState.Loading)
         try {
           val forecast =
-            GeminiPredictorRepository.predictNextSpin(
+            aiClient.predictNextSpin(
               snapshot = current.prediction,
               recentSpins = current.spins,
               physics = current.physics,
             )
           ScreenWatcherBus.publishAiState(AiForecastState.Ready(forecast))
         } catch (e: TimeoutCancellationException) {
-          Log.e("WheelViewModel", "Gemini AI forecast timed out", e)
+          Log.e(TAG, "Astra AI forecast timed out", e)
           ScreenWatcherBus.publishAiState(
-            AiForecastState.Error("Gemini AI timed out. Please try again.")
+            AiForecastState.Error("Astra AI timed out. Please try again.")
           )
         } catch (e: CancellationException) {
           throw e
         } catch (e: Exception) {
-          Log.e("WheelViewModel", "Gemini AI forecast failed", e)
+          Log.e(TAG, "Astra AI forecast failed", e)
           ScreenWatcherBus.publishAiState(
-            AiForecastState.Error(e.localizedMessage ?: "Gemini AI failed.")
+            AiForecastState.Error(e.localizedMessage ?: "Astra AI failed.")
           )
         }
       }
+  }
+
+  fun askAstraQuestion(question: String) {
+    val trimmed = question.trim()
+    if (trimmed.isEmpty()) return
+    tacticianJob?.cancel()
+    val current = uiState.value
+    val currentForecast = (current.aiForecastState as? AiForecastState.Ready)?.forecast
+    tacticianJob =
+      viewModelScope.launch {
+        astraTacticianState.value = AstraTacticianState.Loading
+        try {
+          var finalAnswer = ""
+          aiClient.askAstraTacticianStream(
+            question = trimmed,
+            snapshot = current.prediction,
+            recentSpins = current.spins,
+            physics = current.physics,
+            currentForecast = currentForecast,
+          ).collect { partial ->
+            finalAnswer = partial
+            astraTacticianState.value = AstraTacticianState.Streaming(trimmed, partial)
+          }
+          if (finalAnswer.isNotBlank()) {
+            astraTacticianState.value = AstraTacticianState.Ready(trimmed, finalAnswer)
+          } else {
+            astraTacticianState.value = AstraTacticianState.Error("Astra AI returned an empty response.")
+          }
+        } catch (e: TimeoutCancellationException) {
+          Log.e(TAG, "Astra tactician timed out", e)
+          astraTacticianState.value = AstraTacticianState.Error("Astra AI timed out. Please try again.")
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          Log.e(TAG, "Astra tactician failed", e)
+          astraTacticianState.value =
+            AstraTacticianState.Error(e.localizedMessage ?: "Astra AI request failed.")
+        }
+      }
+  }
+
+  fun dismissAstraTactician() {
+    tacticianJob?.cancel()
+    astraTacticianState.value = AstraTacticianState.Idle
   }
 
   // --- Automated Screen Watcher Config ---
@@ -282,6 +443,14 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
 
   fun setFloatingHudEnabled(enabled: Boolean) {
     ScreenWatcherBus.updateConfig { it.copy(showFloatingHud = enabled) }
+  }
+
+  fun setAutoPredictBeforeDrop(enabled: Boolean) {
+    ScreenWatcherBus.updateConfig { it.copy(autoPredictBeforeDrop = enabled) }
+  }
+
+  fun setAutoAiOnSpin(enabled: Boolean) {
+    ScreenWatcherBus.updateConfig { it.copy(autoAiOnSpin = enabled) }
   }
 
   fun refreshOverlayPermission(hasPermission: Boolean) {
@@ -368,7 +537,6 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
           val state = liveReaderState.value
           if (!state.isTrackingActive) break
           val now = System.currentTimeMillis()
-          // Auto-pause ticker if idle > 18s
           if (now - state.lastUpdatedMs > 18_000L && state.ballLapTapsMs.isNotEmpty()) {
             liveTickerJob = null
             break
@@ -409,15 +577,11 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
     val isNumberPadOpen: Boolean,
     val inspectedPocketId: Int?,
     val isInitialized: Boolean,
-    val watcherState: WatcherRuntimeState,
-    val watcherConfig: WatcherConfig,
-    val aiForecastState: AiForecastState,
-    val physics: PhysicsTelemetrySnapshot,
+    val astraTacticianState: AstraTacticianState,
+    val cloudError: String?,
   )
 
-  class Factory(private val repository: WheelRepository) : ViewModelProvider.Factory {
-    @Suppress("UNCHECKED_CAST")
-    override fun <T : ViewModel> create(modelClass: Class<T>): T =
-      WheelViewModel(repository) as T
+  private companion object {
+    const val TAG = "WheelViewModel"
   }
 }

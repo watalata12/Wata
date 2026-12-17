@@ -70,6 +70,8 @@ fun LiveReaderScreen(
   onSelectScanRegion: (ScanRegionPreset) -> Unit,
   onSelectDetectionMode: (WatcherDetectionMode) -> Unit,
   onToggleFloatingHud: (Boolean) -> Unit,
+  onToggleAutoPredictBeforeDrop: (Boolean) -> Unit,
+  onToggleAutoAiOnSpin: (Boolean) -> Unit,
   onRequestOverlayPermission: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -138,6 +140,7 @@ fun LiveReaderScreen(
           AutoWatcherControlDeck(
             watcherState = uiState.watcherState,
             watcherConfig = uiState.watcherConfig,
+            physics = uiState.physics,
             onStartWatcher = onStartAutoWatcher,
             onTogglePause = onToggleWatcherPause,
             onStopWatcher = onStopAutoWatcher,
@@ -145,6 +148,8 @@ fun LiveReaderScreen(
             onSelectRegion = onSelectScanRegion,
             onSelectMode = onSelectDetectionMode,
             onToggleFloatingHud = onToggleFloatingHud,
+            onToggleAutoPredictBeforeDrop = onToggleAutoPredictBeforeDrop,
+            onToggleAutoAiOnSpin = onToggleAutoAiOnSpin,
             onRequestOverlayPermission = onRequestOverlayPermission,
           )
         }

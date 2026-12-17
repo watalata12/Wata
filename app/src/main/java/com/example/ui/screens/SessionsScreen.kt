@@ -17,8 +17,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Science
 import androidx.compose.material3.Button
@@ -41,19 +43,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.engine.CalibrationMode
 import com.example.engine.WheelGeometry
 import com.example.engine.WheelType
 import com.example.ui.WheelUiState
+import com.example.ui.theme.EmeraldPrimary
 
 @Composable
 fun SessionsScreen(
   uiState: WheelUiState,
+  userEmail: String?,
+  onSignOut: () -> Unit,
   onCreateSession: (String, WheelType) -> Unit,
-  onSelectSession: (Long) -> Unit,
-  onDeleteSession: (Long) -> Unit,
+  onSelectSession: (String) -> Unit,
+  onDeleteSession: (String) -> Unit,
   onClearActiveSpins: () -> Unit,
   onRunCalibrationTest: (WheelType, CalibrationMode) -> Unit,
   modifier: Modifier = Modifier,
@@ -72,6 +78,63 @@ fun SessionsScreen(
           text = stringResource(R.string.sessions_title),
           style = MaterialTheme.typography.headlineMedium,
         )
+      }
+
+      // Firebase Cloud Sync & Account Card
+      item {
+        Card(
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+          border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.45f)),
+          shape = MaterialTheme.shapes.medium,
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Row(
+              modifier = Modifier.weight(1f),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Filled.CloudDone,
+                contentDescription = null,
+                tint = EmeraldPrimary,
+              )
+              Column {
+                Text(
+                  text = "Firebase Cloud Sync Active",
+                  style = MaterialTheme.typography.titleSmall,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                  text = userEmail ?: "Google Account Connected",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+            OutlinedButton(
+              onClick = onSignOut,
+              modifier = Modifier.testTag("sign_out_btn"),
+            ) {
+              Icon(
+                imageVector = Icons.AutoMirrored.Filled.Logout,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+              )
+              Spacer(Modifier.width(6.dp))
+              Text(
+                text = "Sign Out",
+                maxLines = 1,
+                softWrap = false,
+              )
+            }
+          }
+        }
       }
 
       // Create New Wheel Profile

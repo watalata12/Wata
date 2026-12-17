@@ -33,13 +33,14 @@ import com.example.MainActivity
 import com.example.R
 import com.example.ai.AiForecastState
 import com.example.ai.GeminiPredictorRepository
-import com.example.data.WheelDatabase
 import com.example.data.WheelRepository
 import com.example.engine.PredictionSnapshot
 import com.example.engine.RoulettePredictorEngine
 import com.example.engine.SpinDirection
 import com.example.engine.SpinObservation
 import com.example.engine.WheelType
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
@@ -78,6 +79,7 @@ class ScreenWatcherService : Service() {
 
     private const val CHANNEL_ID = "wheelpulse_auto_watcher"
     private const val NOTIFICATION_ID = 4107
+    private const val AUTO_PRESPIN_COOLDOWN_MS = 7_500L
 
     fun buildStartIntent(context: Context, resultCode: Int, data: Intent): Intent =
       Intent(context, ScreenWatcherService::class.java).apply {
@@ -105,7 +107,6 @@ class ScreenWatcherService : Service() {
   private lateinit var repository: WheelRepository
   private val detector = SpinStreamDetector()
   private val motionAnalyzer = ScreenMotionAnalyzer()
-  private var tiltSensor: TableTiltSensor? = null
 
   private val textRecognizer by lazy {
     TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -116,7 +117,7 @@ class ScreenWatcherService : Service() {
   private var imageReader: ImageReader? = null
   private var hudManager: FloatingHudManager? = null
 
-  // Rolling 3-frame ring buffer for multi-frame ball speed, bounce & angle vision analysis
+  // Rolling 3-frame ring buffer for multi-frame pre-spin ball speed, bounce & table-tilt vision
   private val frameBufferLock = Any()
   private val frameRingBuffer = ArrayDeque<Bitmap>()
 
@@ -131,6 +132,13 @@ class ScreenWatcherService : Service() {
   private var captureWidthPx: Int = 720
   private var captureHeightPx: Int = 1280
   private var captureDensityDpi: Int = 320
+  private var wasInForegroundOnLastTick = false
+
+  @Volatile
+  private var hasPrePredictedCurrentSpin = false
+
+  @Volatile
+  private var lastAutoPreSpinTriggerMs = 0L
 
   private val projectionCallback =
     object : MediaProjection.Callback() {
@@ -142,13 +150,11 @@ class ScreenWatcherService : Service() {
   override fun onCreate() {
     super.onCreate()
     createNotificationChannel()
-    val dao = WheelDatabase.getInstance(applicationContext).wheelDao()
-    repository = WheelRepository(dao)
-    tiltSensor = TableTiltSensor(applicationContext)
+    repository = WheelRepository(applicationContext)
     hudManager =
       FloatingHudManager(
         context = applicationContext,
-        onAiScanScreen = { triggerAiScreenScan() },
+        onAiScanScreen = { triggerAiScreenScan(isPreSpinTrigger = true) },
         onTogglePause = { togglePause() },
         onUndoLast = { undoLastSpin() },
         onStopWatcher = { stopWatcherCleanly() },
@@ -176,7 +182,7 @@ class ScreenWatcherService : Service() {
         return START_STICKY
       }
       ACTION_AI_SCAN_SCREEN -> {
-        triggerAiScreenScan()
+        triggerAiScreenScan(isPreSpinTrigger = true)
         return START_STICKY
       }
       ACTION_START -> {
@@ -223,6 +229,7 @@ class ScreenWatcherService : Service() {
     detector.reset()
     motionAnalyzer.reset()
     clearFrameBuffer()
+    hasPrePredictedCurrentSpin = false
 
     val projectionManager = getSystemService(MediaProjectionManager::class.java)
     val projection =
@@ -254,14 +261,12 @@ class ScreenWatcherService : Service() {
         mainHandler,
       )
 
-    tiltSensor?.start()
-
     ScreenWatcherBus.updateState {
       it.copy(
         isRunning = true,
         isPaused = false,
         hasOverlayPermission = Settings.canDrawOverlays(this),
-        statusMessage = "Watching speed, bounce, tilt & numbers",
+        statusMessage = "Armed — switch to your roulette table for pre-spin calls",
         errorMessage = null,
       )
     }
@@ -299,9 +304,11 @@ class ScreenWatcherService : Service() {
     predictionSyncJob?.cancel()
     predictionSyncJob =
       serviceScope.launch {
-        repository.activeSession.collectLatest { session ->
+        val uid = Firebase.auth.currentUser?.uid
+        if (uid.isNullOrBlank()) return@launch
+        repository.observeActiveSession(uid).collectLatest { session ->
           if (session == null) return@collectLatest
-          repository.activeSpins.collectLatest { spins ->
+          repository.observeSpinsForSession(uid, session.id).collectLatest { spins ->
             val snapshot =
               RoulettePredictorEngine.analyze(
                 wheelType = session.wheelType,
@@ -310,6 +317,17 @@ class ScreenWatcherService : Service() {
                 includeWalkForward = false,
               )
             ScreenWatcherBus.publishPrediction(snapshot)
+            val tilt = TableTiltEstimator.inferFromWheelDistribution(snapshot)
+            val currentPhy = ScreenWatcherBus.physics.value
+            if (!currentPhy.isSpinInMotion) {
+              ScreenWatcherBus.publishPhysics(
+                currentPhy.copy(
+                  tableTiltDeg = tilt.tiltDeg,
+                  tableTiltAzimuthDeg = tilt.azimuthDeg,
+                  tableTiltSummary = tilt.summary,
+                )
+              )
+            }
             withContext(Dispatchers.Main) {
               updateUiSurfaces(
                 ScreenWatcherBus.state.value,
@@ -354,7 +372,9 @@ class ScreenWatcherService : Service() {
     scanJob?.cancel()
     scanJob =
       serviceScope.launch {
-        repository.ensureActiveSession()
+        if (!Firebase.auth.currentUser?.uid.isNullOrBlank()) {
+          repository.ensureActiveSession()
+        }
         var frameCounter = 0
         while (isActive) {
           val cfg = ScreenWatcherBus.config.value
@@ -365,24 +385,78 @@ class ScreenWatcherService : Service() {
             continue
           }
 
+          // Never scan WheelPulse's own screen (prevents self-OCR loops and bogus motion artifacts)
+          if (state.isAppInForeground) {
+            if (!wasInForegroundOnLastTick) {
+              wasInForegroundOnLastTick = true
+              motionAnalyzer.reset()
+              detector.reset()
+              clearFrameBuffer()
+              hasPrePredictedCurrentSpin = false
+              runCatching { imageReader?.acquireLatestImage()?.close() }
+              val tilt = TableTiltEstimator.inferFromWheelDistribution(ScreenWatcherBus.latestPrediction.value)
+              ScreenWatcherBus.publishPhysics(
+                PhysicsTelemetrySnapshot(
+                  tableTiltDeg = tilt.tiltDeg,
+                  tableTiltAzimuthDeg = tilt.azimuthDeg,
+                  tableTiltSummary = tilt.summary,
+                )
+              )
+            }
+            delay(450L)
+            continue
+          }
+
+          if (wasInForegroundOnLastTick) {
+            wasInForegroundOnLastTick = false
+            motionAnalyzer.reset()
+            detector.reset()
+            clearFrameBuffer()
+            hasPrePredictedCurrentSpin = false
+            delay(650L)
+          }
+
           val fullFrame = captureFullScreenMaskedBitmap()
           if (fullFrame != null) {
             try {
-              val tiltDeg = tiltSensor?.latestTiltDeg ?: 0.0
-              val azimuthDeg = tiltSensor?.latestAzimuthDeg ?: 0.0
-              val physics = motionAnalyzer.analyzeFrame(fullFrame, tiltDeg, azimuthDeg)
+              val latestSnapshot = ScreenWatcherBus.latestPrediction.value
+              val physics = motionAnalyzer.analyzeFrame(fullFrame, latestSnapshot)
               ScreenWatcherBus.publishPhysics(physics)
               pushFrameToRingBuffer(fullFrame)
 
-              // Run text OCR every 2nd tick (~900ms) for efficiency
+              // Reset pre-spin trigger gate once spin is idle/settled
+              if (!physics.isSpinInMotion && physics.spinCyclePhase == SpinCyclePhase.IDLE) {
+                hasPrePredictedCurrentSpin = false
+              }
+
+              // PRE-SPIN TRIGGER: automatically analyze 3 motion frames & predict BEFORE the ball lands!
+              val bufferedCount = synchronized(frameBufferLock) { frameRingBuffer.size }
+              val now = System.currentTimeMillis()
+              if (
+                cfg.autoPredictBeforeDrop &&
+                  !hasPrePredictedCurrentSpin &&
+                  bufferedCount >= 2 &&
+                  (physics.spinCyclePhase == SpinCyclePhase.PRE_DROP_DECEL ||
+                    (physics.spinCyclePhase == SpinCyclePhase.FAST_ORBIT && physics.estimatedBallRpm > 4.0)) &&
+                  now - lastAutoPreSpinTriggerMs >= AUTO_PRESPIN_COOLDOWN_MS &&
+                  aiRefreshJob?.isActive != true
+              ) {
+                hasPrePredictedCurrentSpin = true
+                lastAutoPreSpinTriggerMs = now
+                ScreenWatcherBus.updateState {
+                  it.copy(statusMessage = "Spin detected (${String.format("%.1f", physics.estimatedBallRpm)} RPM) · Predicting BEFORE drop…")
+                }
+                triggerAiScreenScan(isPreSpinTrigger = true)
+              }
+
               frameCounter++
               if (frameCounter % 2 == 0) {
                 runOcrDetectionOnFrame(fullFrame, cfg, physics)
               } else {
                 withContext(Dispatchers.Main) {
-                  hudManager?.update(
+                  updateUiSurfaces(
                     ScreenWatcherBus.state.value,
-                    ScreenWatcherBus.latestPrediction.value,
+                    latestSnapshot,
                     ScreenWatcherBus.aiState.value,
                     physics,
                   )
@@ -420,7 +494,13 @@ class ScreenWatcherService : Service() {
 
     try {
       val recognized = recognizeText(cropped)
-      val activeSession = repository.activeSession.first()
+      if (NumberOcrParser.looksLikeSelfUi(recognized.text)) {
+        return
+      }
+
+      val uid = Firebase.auth.currentUser?.uid
+      val activeSession =
+        if (!uid.isNullOrBlank()) repository.observeActiveSession(uid).first() else null
       val allowDoubleZero = activeSession?.wheelType == WheelType.AMERICAN
 
       val scaleX = screenWidthPx.toFloat() / fullFrame.width.toFloat()
@@ -451,6 +531,7 @@ class ScreenWatcherService : Service() {
           excludeTop = excl?.top,
           excludeRight = excl?.right,
           excludeBottom = excl?.bottom,
+          minTopY = screenHeightPx * 0.038f,
         )
 
       val labelsPreview = tokens.take(6).map { it.displayLabel }
@@ -463,6 +544,7 @@ class ScreenWatcherService : Service() {
 
       val newPocketId = detector.onFrame(tokens, cfg.detectionMode)
       if (newPocketId != null && activeSession != null) {
+        hasPrePredictedCurrentSpin = false
         repository.logSpin(
           sessionId = activeSession.id,
           pocketId = newPocketId,
@@ -479,19 +561,21 @@ class ScreenWatcherService : Service() {
           it.copy(
             autoCaughtCount = it.autoCaughtCount + 1,
             lastCaughtSpin = caughtSpin,
-            statusMessage = "Caught $label · Refreshing 1-number AI call",
+            statusMessage = "Landed $label · Ready for next spin",
           )
         }
 
-        val updatedSpins = repository.activeSpins.first()
-        val snapshot =
-          RoulettePredictorEngine.analyze(
-            wheelType = activeSession.wheelType,
-            spins = updatedSpins,
-            activeDirection = SpinDirection.CW,
-            includeWalkForward = false,
-          )
-        refreshAiForecastAsync(snapshot, updatedSpins, physics)
+        if (cfg.autoAiOnSpin && !uid.isNullOrBlank()) {
+          val updatedSpins = repository.observeActiveSpins(uid).first()
+          val snapshot =
+            RoulettePredictorEngine.analyze(
+              wheelType = activeSession.wheelType,
+              spins = updatedSpins,
+              activeDirection = SpinDirection.CW,
+              includeWalkForward = false,
+            )
+          refreshAiForecastAsync(snapshot, updatedSpins, physics)
+        }
       }
     } finally {
       cropped.recycle()
@@ -534,28 +618,41 @@ class ScreenWatcherService : Service() {
       serviceScope.launch {
         ScreenWatcherBus.publishAiState(AiForecastState.Loading)
         try {
-          val forecast = GeminiPredictorRepository.predictNextSpin(snapshot, spins, physics)
+          val forecast =
+            GeminiPredictorRepository.predictNextSpin(
+              context = applicationContext,
+              snapshot = snapshot,
+              recentSpins = spins,
+              physics = physics,
+            )
           ScreenWatcherBus.publishAiState(AiForecastState.Ready(forecast))
         } catch (e: TimeoutCancellationException) {
           Log.e(TAG, "AI forecast timed out", e)
           ScreenWatcherBus.publishAiState(
-            AiForecastState.Error("Gemini AI timed out. Tap AI Scan to retry.")
+            AiForecastState.Error("Astra AI timed out. Tap Astra Scan to retry.")
           )
         } catch (e: CancellationException) {
           throw e
         } catch (e: Exception) {
           Log.e(TAG, "AI forecast failed", e)
           ScreenWatcherBus.publishAiState(
-            AiForecastState.Error(e.localizedMessage ?: "AI forecast failed.")
+            AiForecastState.Error(e.localizedMessage ?: "Astra AI forecast failed.")
           )
         }
       }
   }
 
-  private fun triggerAiScreenScan() {
+  private fun triggerAiScreenScan(isPreSpinTrigger: Boolean) {
     if (aiRefreshJob?.isActive == true) return
     aiRefreshJob =
       serviceScope.launch {
+        if (ScreenWatcherBus.state.value.isAppInForeground) {
+          ScreenWatcherBus.publishAiState(
+            AiForecastState.Error("Switch to your roulette table first, then tap Astra Scan on the floating HUD.")
+          )
+          return@launch
+        }
+
         val frames = snapshotBufferedFrames().toMutableList()
         if (frames.isEmpty()) {
           captureFullScreenMaskedBitmap()?.let { frames.add(it) }
@@ -569,28 +666,35 @@ class ScreenWatcherService : Service() {
 
         ScreenWatcherBus.publishAiState(AiForecastState.Loading)
         try {
-          val activeSession = repository.activeSession.first()
+          val uid = Firebase.auth.currentUser?.uid
+          val activeSession =
+            if (!uid.isNullOrBlank()) repository.observeActiveSession(uid).first() else null
           val wheelType = activeSession?.wheelType ?: WheelType.EUROPEAN
-          val existingSpins = repository.activeSpins.first()
+          val existingSpins =
+            if (!uid.isNullOrBlank()) repository.observeActiveSpins(uid).first() else emptyList()
           val physics = ScreenWatcherBus.physics.value
 
           val scanResult =
             GeminiPredictorRepository.analyzeScreenAndPredict(
+              context = applicationContext,
               frames = frames,
               wheelType = wheelType,
               existingSpins = existingSpins,
               physics = physics,
+              isPreSpinTrigger = isPreSpinTrigger,
             )
 
           var addedCount = 0
-          if (activeSession != null) {
+          if (activeSession != null && !physics.isSpinInMotion) {
             if (scanResult.visibleHistoryPocketIds.isNotEmpty()) {
               addedCount =
-                repository.importVisibleHistory(
-                  sessionId = activeSession.id,
-                  newestFirstPocketIds = scanResult.visibleHistoryPocketIds,
-                  existingOldestFirst = existingSpins,
-                )
+                repository
+                  .importVisibleHistory(
+                    sessionId = activeSession.id,
+                    newestFirstPocketIds = scanResult.visibleHistoryPocketIds,
+                    existingOldestFirst = existingSpins,
+                  )
+                  .getOrDefault(0)
             } else if (scanResult.latestResultPocketId != null) {
               val lastLogged = existingSpins.lastOrNull()?.pocketId
               if (lastLogged != scanResult.latestResultPocketId) {
@@ -618,22 +722,21 @@ class ScreenWatcherService : Service() {
                   )
                 } ?: st.lastCaughtSpin,
               statusMessage =
-                if (addedCount > 0) "AI Vision read $addedCount spin(s) · 1-Number Call ready"
-                else "AI Vision analyzed speed/tilt · 1-Number Call ready",
+                "Pre-Spin Call #${scanResult.forecast.primaryLabel} · ${String.format("%.1f", physics.estimatedBallRpm)} RPM · ${physics.spinBounceCount} bounces",
             )
           }
           ScreenWatcherBus.publishAiState(AiForecastState.Ready(scanResult.forecast))
         } catch (e: TimeoutCancellationException) {
-          Log.e(TAG, "Gemini Vision scan timed out", e)
+          Log.e(TAG, "Astra Vision scan timed out", e)
           ScreenWatcherBus.publishAiState(
-            AiForecastState.Error("Gemini Vision timed out. Tap AI Scan to retry.")
+            AiForecastState.Error("Astra Vision timed out. Tap Astra Scan to retry.")
           )
         } catch (e: CancellationException) {
           throw e
         } catch (e: Exception) {
-          Log.e(TAG, "Gemini Vision scan failed", e)
+          Log.e(TAG, "Astra Vision scan failed", e)
           ScreenWatcherBus.publishAiState(
-            AiForecastState.Error(e.localizedMessage ?: "AI screen scan failed.")
+            AiForecastState.Error(e.localizedMessage ?: "Astra screen scan failed.")
           )
         } finally {
           frames.forEach { bmp -> if (!bmp.isRecycled) bmp.recycle() }
@@ -699,7 +802,7 @@ class ScreenWatcherService : Service() {
       val nextPaused = !it.isPaused
       it.copy(
         isPaused = nextPaused,
-        statusMessage = if (nextPaused) "Screen watcher paused" else "Watching screen & physics",
+        statusMessage = if (nextPaused) "Screen watcher paused" else "Watching pre-spin speed & bounces",
       )
     }
     updateUiSurfaces(
@@ -712,7 +815,8 @@ class ScreenWatcherService : Service() {
 
   private fun undoLastSpin() {
     serviceScope.launch {
-      val activeSession = repository.activeSession.first() ?: return@launch
+      val uid = Firebase.auth.currentUser?.uid ?: return@launch
+      val activeSession = repository.observeActiveSession(uid).first() ?: return@launch
       repository.undoLastSpin(activeSession.id)
       ScreenWatcherBus.updateState {
         it.copy(
@@ -724,14 +828,16 @@ class ScreenWatcherService : Service() {
   }
 
   private fun syncHudVisibility() {
+    val st = ScreenWatcherBus.state.value
     val shouldShow =
-      ScreenWatcherBus.state.value.isRunning &&
+      st.isRunning &&
         ScreenWatcherBus.config.value.showFloatingHud &&
+        !st.isAppInForeground &&
         Settings.canDrawOverlays(this)
     if (shouldShow) {
       hudManager?.show()
       hudManager?.update(
-        ScreenWatcherBus.state.value,
+        st,
         ScreenWatcherBus.latestPrediction.value,
         ScreenWatcherBus.aiState.value,
         ScreenWatcherBus.physics.value,
@@ -792,17 +898,18 @@ class ScreenWatcherService : Service() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
 
-    val mathPick =
-      snapshot?.topPockets?.firstOrNull()?.pocket?.displayLabel
+    val preSpinPick =
+      physics.liveKinematicTargetId?.let { GeminiPredictorRepository.formatPocketLabel(it) }
+        ?: snapshot?.topPockets?.firstOrNull()?.pocket?.displayLabel
         ?: snapshot?.recommendedCenter?.displayLabel
         ?: "0"
 
     val title =
       when {
         aiState is AiForecastState.Ready ->
-          "NEXT NUMBER: ${aiState.forecast.primaryLabel} (${aiState.forecast.confidencePercent}%)"
+          "PRE-SPIN CALL: ${aiState.forecast.primaryLabel} (${aiState.forecast.confidencePercent}%)"
         state.isPaused -> "WheelPulse Paused · ${state.autoCaughtCount} caught"
-        else -> "NEXT NUMBER: $mathPick · ${physics.estimatedBallSpeedLabel}"
+        else -> "PRE-SPIN CALL: $preSpinPick · ${physics.estimatedBallSpeedLabel}"
       }
 
     val body =
@@ -810,7 +917,7 @@ class ScreenWatcherService : Service() {
         aiState is AiForecastState.Ready ->
           "${aiState.forecast.ballSpeedAssessment} · ${aiState.forecast.bounceAndAngleAssessment}"
         else ->
-          "Tilt ${String.format("%.1f°", physics.tableTiltDeg)} · Jump ${String.format("%.2f", physics.bounceImpulseIndex)} · Tap AI Scan"
+          "${physics.spinBounceCount} bounces · ${physics.tableTiltSummary}"
       }
 
     return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -821,7 +928,7 @@ class ScreenWatcherService : Service() {
       .setOngoing(true)
       .setOnlyAlertOnce(true)
       .setContentIntent(openIntent)
-      .addAction(0, "AI Scan", aiScanIntent)
+      .addAction(0, "Astra Scan", aiScanIntent)
       .addAction(
         0,
         if (state.isPaused) getString(R.string.resume_auto_watch) else getString(R.string.pause_auto_watch),
@@ -853,7 +960,6 @@ class ScreenWatcherService : Service() {
     aiSyncJob?.cancel()
     aiRefreshJob?.cancel()
     configSyncJob?.cancel()
-    tiltSensor?.stop()
     hudManager?.hide()
     releaseProjectionResources()
     clearFrameBuffer()
@@ -886,7 +992,6 @@ class ScreenWatcherService : Service() {
     aiSyncJob?.cancel()
     aiRefreshJob?.cancel()
     configSyncJob?.cancel()
-    tiltSensor?.stop()
     hudManager?.hide()
     releaseProjectionResources()
     clearFrameBuffer()

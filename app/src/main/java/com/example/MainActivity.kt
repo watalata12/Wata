@@ -15,13 +15,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -48,17 +46,33 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.ai.configureAppCheck
-import com.example.data.WheelDatabase
+import com.example.ai.ensureFirebaseInitialized
+import com.example.auth.AuthScreen
+import com.example.auth.authStateFlow
+import com.example.auth.signOutUser
 import com.example.data.WheelRepository
 import com.example.ui.AppTab
+import com.example.ui.AstraAiClient
 import com.example.ui.WheelUiState
 import com.example.ui.WheelViewModel
 import com.example.ui.components.SpinInputSheet
@@ -71,6 +85,10 @@ import com.example.watcher.ScanRegionPreset
 import com.example.watcher.ScreenWatcherBus
 import com.example.watcher.ScreenWatcherService
 import com.example.watcher.WatcherDetectionMode
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
 
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -78,131 +96,53 @@ class MainActivity : ComponentActivity() {
     configureAppCheck(this, intent)
     enableEdgeToEdge()
 
-    val database = WheelDatabase.getInstance(applicationContext)
-    val repository = WheelRepository(database.wheelDao())
-
     setContent {
       WheelPulseTheme {
-        val viewModel: WheelViewModel =
-          viewModel(factory = WheelViewModel.Factory(repository))
-        val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-        val context = LocalContext.current
-        val lifecycleOwner = LocalLifecycleOwner.current
-
-        val projectionLauncher =
-          rememberLauncherForActivityResult(
-            contract = ActivityResultContracts.StartActivityForResult(),
-          ) { result ->
-            if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-              val serviceIntent =
-                ScreenWatcherService.buildStartIntent(
-                  context = context,
-                  resultCode = result.resultCode,
-                  data = result.data!!,
-                )
-              ContextCompat.startForegroundService(context, serviceIntent)
-            } else {
-              ScreenWatcherBus.updateState {
-                it.copy(errorMessage = "Screen capture permission is required to watch numbers.")
-              }
-            }
-          }
-
-        val launchScreenCapturePrompt = {
-          val manager = context.getSystemService(MediaProjectionManager::class.java)
-          projectionLauncher.launch(manager.createScreenCaptureIntent())
-        }
-
-        val notifPermissionLauncher =
-          rememberLauncherForActivityResult(
-            contract = ActivityResultContracts.RequestPermission(),
-          ) { _ ->
-            launchScreenCapturePrompt()
-          }
-
-        val startAutoWatcher = {
-          if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-              ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS,
-              ) != PackageManager.PERMISSION_GRANTED
-          ) {
-            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        val firebaseReady = remember { ensureFirebaseInitialized(applicationContext) }
+        if (!firebaseReady) {
+          FirebaseConfigMissingScreen()
+        } else {
+          val auth = Firebase.auth
+          val currentUser by
+            auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
+          val user = currentUser
+          if (user == null) {
+            AuthScreen(onAuthSuccess = {})
           } else {
-            launchScreenCapturePrompt()
-          }
-        }
-
-        val requestOverlayPermission = {
-          val intent =
-            Intent(
-              Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-              Uri.parse("package:${context.packageName}"),
-            )
-          context.startActivity(intent)
-        }
-
-        LaunchedEffect(Unit) {
-          viewModel.refreshOverlayPermission(Settings.canDrawOverlays(context))
-        }
-
-        DisposableEffect(lifecycleOwner) {
-          val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-              val canDraw = Settings.canDrawOverlays(context)
-              viewModel.refreshOverlayPermission(canDraw)
-              if (ScreenWatcherBus.state.value.isRunning) {
-                context.startService(
-                  Intent(context, ScreenWatcherService::class.java).apply {
-                    action = ScreenWatcherService.ACTION_REFRESH_HUD
-                  }
-                )
-              }
+            key(user.uid) {
+              AuthenticatedWheelPulseRoot(user = user)
             }
           }
-          lifecycleOwner.lifecycle.addObserver(observer)
-          onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
         }
+      }
+    }
+  }
+}
 
-        WheelPulseApp(
-          uiState = uiState,
-          onSelectTab = viewModel::selectTab,
-          onOpenNumberPad = viewModel::openNumberPad,
-          onToggleDirection = viewModel::toggleDirection,
-          onSetWheelType = viewModel::setWheelType,
-          onLogSpin = viewModel::logSpin,
-          onUndoSpin = viewModel::undoLastSpin,
-          onInspectPocket = viewModel::inspectPocket,
-          onTapWheelZero = viewModel::tapWheelZeroPass,
-          onTapBallLap = viewModel::tapBallLap,
-          onToggleBallOpposite = viewModel::toggleBallOppositeRotor,
-          onResetLive = viewModel::resetLiveReader,
-          onCreateSession = viewModel::createSession,
-          onSelectSession = viewModel::selectSession,
-          onDeleteSession = viewModel::deleteSession,
-          onClearSpins = viewModel::clearActiveSessionSpins,
-          onRunCalibrationTest = viewModel::runCalibrationTest,
-          onStartAutoWatcher = startAutoWatcher,
-          onToggleWatcherPause = {
-            context.startService(ScreenWatcherService.buildTogglePauseIntent(context))
-          },
-          onStopAutoWatcher = {
-            context.startService(ScreenWatcherService.buildStopIntent(context))
-          },
-          onSelectScanRegion = viewModel::setScanRegionPreset,
-          onSelectDetectionMode = viewModel::setWatcherDetectionMode,
-          onToggleFloatingHud = { enabled ->
-            if (enabled && !Settings.canDrawOverlays(context)) {
-              requestOverlayPermission()
-            }
-            viewModel.setFloatingHudEnabled(enabled)
-          },
-          onRequestOverlayPermission = requestOverlayPermission,
-          onAskAiForecast = viewModel::requestAiForecast,
-          onAiScanScreen = {
-            context.startService(ScreenWatcherService.buildAiScanIntent(context))
-          },
+@Composable
+private fun FirebaseConfigMissingScreen() {
+  Scaffold(
+    modifier = Modifier.fillMaxSize(),
+    containerColor = MaterialTheme.colorScheme.background,
+  ) { innerPadding ->
+    Box(
+      modifier = Modifier.fillMaxSize().padding(innerPadding).padding(24.dp),
+      contentAlignment = Alignment.Center,
+    ) {
+      Column(
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+      ) {
+        Text(
+          text = "Firebase Configuration Missing",
+          style = MaterialTheme.typography.headlineSmall,
+          color = MaterialTheme.colorScheme.error,
+        )
+        Text(
+          text =
+            "This APK was built without app/google-services.json. Download the APK directly from AI Studio's Settings → Generate APK menu or configure the GOOGLE_SERVICES_JSON secret in GitHub Actions.",
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
       }
     }
@@ -210,8 +150,188 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
+private fun AuthenticatedWheelPulseRoot(user: FirebaseUser) {
+  val viewModel: WheelViewModel =
+    viewModel(
+      key = user.uid,
+      factory =
+        viewModelFactory {
+          initializer {
+            val app =
+              checkNotNull(this[APPLICATION_KEY]) {
+                "APPLICATION_KEY missing from CreationExtras"
+              }
+            val databaseId = app.getString(R.string.firestore_database_id)
+            val db = FirebaseFirestore.getInstance(databaseId)
+            WheelViewModel(
+              repository = WheelRepository(db),
+              currentUserId = user.uid,
+              aiClient = AstraAiClient(app.applicationContext),
+            )
+          }
+        },
+    )
+
+  val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val scope = rememberCoroutineScope()
+  val credentialManager = remember(context) { CredentialManager.create(context) }
+
+  val projectionLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+      if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+        val serviceIntent =
+          ScreenWatcherService.buildStartIntent(
+            context = context,
+            resultCode = result.resultCode,
+            data = result.data!!,
+          )
+        ContextCompat.startForegroundService(context, serviceIntent)
+      } else {
+        ScreenWatcherBus.updateState {
+          it.copy(errorMessage = "Screen capture permission is required to watch numbers.")
+        }
+      }
+    }
+
+  val launchScreenCapturePrompt = {
+    val manager = context.getSystemService(MediaProjectionManager::class.java)
+    projectionLauncher.launch(manager.createScreenCaptureIntent())
+  }
+
+  val notifPermissionLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+      launchScreenCapturePrompt()
+    }
+
+  val startAutoWatcher = {
+    if (
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(
+          context,
+          Manifest.permission.POST_NOTIFICATIONS,
+        ) != PackageManager.PERMISSION_GRANTED
+    ) {
+      notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    } else {
+      launchScreenCapturePrompt()
+    }
+  }
+
+  val requestOverlayPermission = {
+    val intent =
+      Intent(
+        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+        Uri.parse("package:${context.packageName}"),
+      )
+    context.startActivity(intent)
+  }
+
+  LaunchedEffect(Unit) {
+    viewModel.refreshOverlayPermission(Settings.canDrawOverlays(context))
+  }
+
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      when (event) {
+        Lifecycle.Event.ON_RESUME -> {
+          val canDraw = Settings.canDrawOverlays(context)
+          viewModel.refreshOverlayPermission(canDraw)
+          ScreenWatcherBus.updateState { it.copy(isAppInForeground = true) }
+          if (ScreenWatcherBus.state.value.isRunning) {
+            context.startService(
+              Intent(context, ScreenWatcherService::class.java).apply {
+                action = ScreenWatcherService.ACTION_REFRESH_HUD
+              }
+            )
+          }
+        }
+        Lifecycle.Event.ON_PAUSE -> {
+          ScreenWatcherBus.updateState { it.copy(isAppInForeground = false) }
+          if (ScreenWatcherBus.state.value.isRunning) {
+            context.startService(
+              Intent(context, ScreenWatcherService::class.java).apply {
+                action = ScreenWatcherService.ACTION_REFRESH_HUD
+              }
+            )
+          }
+        }
+        else -> Unit
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
+
+  WheelPulseApp(
+    uiState = uiState,
+    userEmail = user.email ?: user.displayName,
+    onSignOut = {
+      signOutUser(
+        credentialManager = credentialManager,
+        scope = scope,
+        onBeforeSignOut = {
+          if (ScreenWatcherBus.state.value.isRunning) {
+            context.startService(ScreenWatcherService.buildStopIntent(context))
+          }
+        },
+      )
+    },
+    onDismissCloudError = viewModel::dismissCloudError,
+    onSelectTab = viewModel::selectTab,
+    onOpenNumberPad = viewModel::openNumberPad,
+    onToggleDirection = viewModel::toggleDirection,
+    onSetWheelType = viewModel::setWheelType,
+    onLogSpin = viewModel::logSpin,
+    onUndoSpin = viewModel::undoLastSpin,
+    onInspectPocket = viewModel::inspectPocket,
+    onTapWheelZero = viewModel::tapWheelZeroPass,
+    onTapBallLap = viewModel::tapBallLap,
+    onToggleBallOpposite = viewModel::toggleBallOppositeRotor,
+    onResetLive = viewModel::resetLiveReader,
+    onCreateSession = viewModel::createSession,
+    onSelectSession = viewModel::selectSession,
+    onDeleteSession = viewModel::deleteSession,
+    onClearSpins = viewModel::clearActiveSessionSpins,
+    onRunCalibrationTest = viewModel::runCalibrationTest,
+    onStartAutoWatcher = startAutoWatcher,
+    onToggleWatcherPause = {
+      context.startService(ScreenWatcherService.buildTogglePauseIntent(context))
+    },
+    onStopAutoWatcher = {
+      context.startService(ScreenWatcherService.buildStopIntent(context))
+    },
+    onSelectScanRegion = viewModel::setScanRegionPreset,
+    onSelectDetectionMode = viewModel::setWatcherDetectionMode,
+    onToggleFloatingHud = { enabled ->
+      if (enabled && !Settings.canDrawOverlays(context)) {
+        requestOverlayPermission()
+      }
+      viewModel.setFloatingHudEnabled(enabled)
+    },
+    onToggleAutoPredictBeforeDrop = viewModel::setAutoPredictBeforeDrop,
+    onToggleAutoAiOnSpin = viewModel::setAutoAiOnSpin,
+    onRequestOverlayPermission = requestOverlayPermission,
+    onAskAiForecast = viewModel::requestAiForecast,
+    onAiScanScreen = {
+      context.startService(ScreenWatcherService.buildAiScanIntent(context))
+    },
+    onAskAstraQuestion = viewModel::askAstraQuestion,
+    onDismissAstraTactician = viewModel::dismissAstraTactician,
+  )
+}
+
+@Composable
 fun WheelPulseApp(
   uiState: WheelUiState,
+  userEmail: String? = null,
+  onSignOut: () -> Unit = {},
+  onDismissCloudError: () -> Unit = {},
   onSelectTab: (AppTab) -> Unit,
   onOpenNumberPad: (Boolean) -> Unit,
   onToggleDirection: () -> Unit,
@@ -224,8 +344,8 @@ fun WheelPulseApp(
   onToggleBallOpposite: () -> Unit,
   onResetLive: () -> Unit,
   onCreateSession: (String, com.example.engine.WheelType) -> Unit,
-  onSelectSession: (Long) -> Unit,
-  onDeleteSession: (Long) -> Unit,
+  onSelectSession: (String) -> Unit,
+  onDeleteSession: (String) -> Unit,
   onClearSpins: () -> Unit,
   onRunCalibrationTest: (com.example.engine.WheelType, com.example.engine.CalibrationMode) -> Unit,
   onStartAutoWatcher: () -> Unit,
@@ -234,9 +354,13 @@ fun WheelPulseApp(
   onSelectScanRegion: (ScanRegionPreset) -> Unit,
   onSelectDetectionMode: (WatcherDetectionMode) -> Unit,
   onToggleFloatingHud: (Boolean) -> Unit,
+  onToggleAutoPredictBeforeDrop: (Boolean) -> Unit,
+  onToggleAutoAiOnSpin: (Boolean) -> Unit,
   onRequestOverlayPermission: () -> Unit,
   onAskAiForecast: () -> Unit,
   onAiScanScreen: () -> Unit,
+  onAskAstraQuestion: (String) -> Unit,
+  onDismissAstraTactician: () -> Unit,
 ) {
   BackHandler(
     enabled =
@@ -340,6 +464,9 @@ fun WheelPulseApp(
               onStopAutoWatcher = onStopAutoWatcher,
               onAskAiForecast = onAskAiForecast,
               onAiScanScreen = onAiScanScreen,
+              onAskAstraQuestion = onAskAstraQuestion,
+              onDismissAstraTactician = onDismissAstraTactician,
+              onDismissCloudError = onDismissCloudError,
               modifier = contentModifier,
             )
           AppTab.LIVE_READER ->
@@ -358,6 +485,8 @@ fun WheelPulseApp(
               onSelectScanRegion = onSelectScanRegion,
               onSelectDetectionMode = onSelectDetectionMode,
               onToggleFloatingHud = onToggleFloatingHud,
+              onToggleAutoPredictBeforeDrop = onToggleAutoPredictBeforeDrop,
+              onToggleAutoAiOnSpin = onToggleAutoAiOnSpin,
               onRequestOverlayPermission = onRequestOverlayPermission,
               modifier = contentModifier,
             )
@@ -369,6 +498,8 @@ fun WheelPulseApp(
           AppTab.SESSIONS ->
             SessionsScreen(
               uiState = uiState,
+              userEmail = userEmail,
+              onSignOut = onSignOut,
               onCreateSession = onCreateSession,
               onSelectSession = onSelectSession,
               onDeleteSession = onDeleteSession,

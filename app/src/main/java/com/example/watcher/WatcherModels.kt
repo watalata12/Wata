@@ -18,7 +18,7 @@ enum class ScanRegionPreset(
   TOP_BANNER("Top Banner", 0.04f, 0.30f, 0.04f, 0.96f),
   CENTER_ZONE("Center Result", 0.25f, 0.65f, 0.10f, 0.90f),
   BOTTOM_STRIP("Bottom Strip", 0.66f, 0.92f, 0.04f, 0.96f),
-  FULL_SCREEN("Full Screen", 0.03f, 0.95f, 0.02f, 0.98f),
+  FULL_SCREEN("Full Screen", 0.04f, 0.94f, 0.02f, 0.98f),
 }
 
 enum class WatcherDetectionMode(
@@ -39,6 +39,8 @@ data class WatcherConfig(
   val regionPreset: ScanRegionPreset = ScanRegionPreset.TOP_BANNER,
   val detectionMode: WatcherDetectionMode = WatcherDetectionMode.RESULT_POPUP,
   val showFloatingHud: Boolean = true,
+  val autoPredictBeforeDrop: Boolean = true,
+  val autoAiOnSpin: Boolean = true,
   val scanIntervalMs: Long = 700L,
 )
 
@@ -51,6 +53,7 @@ data class AutoCaughtSpin(
 data class WatcherRuntimeState(
   val isRunning: Boolean = false,
   val isPaused: Boolean = false,
+  val isAppInForeground: Boolean = true,
   val hasOverlayPermission: Boolean = false,
   val autoCaughtCount: Int = 0,
   val lastCaughtSpin: AutoCaughtSpin? = null,

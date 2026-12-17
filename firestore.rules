@@ -1,0 +1,87 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidWheelSession(data, userId) {
+      return data.userId == userId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.wheelType is string && data.wheelType in ['EUROPEAN', 'AMERICAN'] &&
+        data.active is bool &&
+        data.simulationTest is bool &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidSpinEntry(data, userId, sessionId) {
+      return data.userId == userId &&
+        data.sessionId == sessionId &&
+        data.pocketId is int && data.pocketId >= 0 && data.pocketId <= 37 &&
+        data.direction is string && data.direction in ['CW', 'CCW'] &&
+        data.timestampMs is int && data.timestampMs > 0 &&
+        (!('wheelRpm' in data) || (data.wheelRpm is number && data.wheelRpm > 0 && data.wheelRpm <= 120)) &&
+        (!('ballLapMs' in data) || (data.ballLapMs is number && data.ballLapMs > 0 && data.ballLapMs <= 60000)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    match /users/{userId}/sessions/{sessionId} {
+      allow get: if isOwner(userId) && isValidId(sessionId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+        isValidId(sessionId) &&
+        incoming().keys().hasAll(['userId', 'name', 'wheelType', 'active', 'simulationTest', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'name', 'wheelType', 'active', 'simulationTest', 'createdAt', 'updatedAt']) &&
+        isValidWheelSession(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+        isValidId(sessionId) &&
+        isValidWheelSession(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().simulationTest == existing().simulationTest &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'wheelType', 'active', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(sessionId);
+
+      match /spins/{spinId} {
+        allow get: if isOwner(userId) && isValidId(sessionId) && isValidId(spinId);
+        allow list: if isOwner(userId) && isValidId(sessionId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(sessionId) &&
+          isValidId(spinId) &&
+          incoming().keys().hasAll(['userId', 'sessionId', 'pocketId', 'direction', 'timestampMs', 'createdAt']) &&
+          incoming().keys().hasOnly(['userId', 'sessionId', 'pocketId', 'direction', 'wheelRpm', 'ballLapMs', 'timestampMs', 'createdAt']) &&
+          isValidSpinEntry(incoming(), userId, sessionId) &&
+          existsAfter(/databases/$(database)/documents/users/$(userId)/sessions/$(sessionId));
+
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(sessionId) && isValidId(spinId);
+      }
+    }
+  }
+}

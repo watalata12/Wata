@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -14,6 +15,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -37,11 +40,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.EmeraldPrimary
+import com.example.watcher.PhysicsTelemetrySnapshot
 import com.example.watcher.ScanRegionPreset
 import com.example.watcher.WatcherConfig
 import com.example.watcher.WatcherDetectionMode
@@ -105,26 +110,30 @@ fun DashboardAutoWatchBanner(
               text =
                 when {
                   isRunning && watcherState.isPaused -> "Auto Watcher Paused"
-                  isRunning -> "Watching Screen · ${watcherState.autoCaughtCount} caught"
+                  isRunning -> "Watcher Armed · ${watcherState.autoCaughtCount} caught"
                   else -> stringResource(R.string.auto_watcher_title)
                 },
               style = MaterialTheme.typography.titleSmall,
               color = MaterialTheme.colorScheme.onSurface,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
             )
             Text(
               text =
                 if (isRunning) {
                   val last = watcherState.lastCaughtSpin?.displayLabel
                   if (last != null) {
-                    "Last hit $last · ${watcherConfig.regionPreset.label} · ${watcherConfig.detectionMode.label}"
+                    "Last hit $last · Switch to roulette app for HUD"
                   } else {
-                    "${watcherConfig.regionPreset.label} · Scanning for numbers…"
+                    "Switch to Chrome/roulette app — HUD pops up there"
                   }
                 } else {
                   stringResource(R.string.auto_watcher_subtitle)
                 },
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
             )
           }
         }
@@ -132,11 +141,12 @@ fun DashboardAutoWatchBanner(
         if (!isRunning) {
           OutlinedButton(
             onClick = onOpenWatcherSettings,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
             modifier = Modifier.testTag("dashboard_watcher_config_btn"),
           ) {
-            Icon(Icons.Filled.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
+            Icon(Icons.Filled.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(4.dp))
-            Text("Setup")
+            Text("Setup", maxLines = 1, softWrap = false)
           }
         }
       }
@@ -148,7 +158,7 @@ fun DashboardAutoWatchBanner(
         ) {
           Icon(Icons.Filled.Visibility, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(Modifier.width(8.dp))
-          Text(stringResource(R.string.start_auto_watch))
+          Text(stringResource(R.string.start_auto_watch), maxLines = 1, softWrap = false)
         }
       } else {
         Row(
@@ -157,30 +167,37 @@ fun DashboardAutoWatchBanner(
         ) {
           OutlinedButton(
             onClick = onTogglePause,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
             modifier = Modifier.weight(1f).testTag("dashboard_pause_watcher_btn"),
           ) {
             Icon(
               imageVector =
                 if (watcherState.isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
               contentDescription = null,
-              modifier = Modifier.size(18.dp),
+              modifier = Modifier.size(16.dp),
             )
             Spacer(Modifier.width(4.dp))
             Text(
-              if (watcherState.isPaused) stringResource(R.string.resume_auto_watch)
-              else stringResource(R.string.pause_auto_watch),
+              text =
+                if (watcherState.isPaused) stringResource(R.string.resume_auto_watch)
+                else stringResource(R.string.pause_auto_watch),
+              maxLines = 1,
+              softWrap = false,
+              overflow = TextOverflow.Ellipsis,
             )
           }
           OutlinedButton(
             onClick = onOpenWatcherSettings,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
             modifier = Modifier.weight(1f).testTag("dashboard_watcher_tune_btn"),
           ) {
-            Icon(Icons.Filled.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
+            Icon(Icons.Filled.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(4.dp))
-            Text("Zone")
+            Text("Zone", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
           }
           Button(
             onClick = onStopWatcher,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
             colors =
               ButtonDefaults.buttonColors(
                 containerColor = CrimsonAlert.copy(alpha = 0.2f),
@@ -188,9 +205,9 @@ fun DashboardAutoWatchBanner(
               ),
             modifier = Modifier.weight(1f).testTag("dashboard_stop_watcher_btn"),
           ) {
-            Icon(Icons.Filled.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+            Icon(Icons.Filled.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(4.dp))
-            Text("Stop")
+            Text("Stop", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
           }
         }
       }
@@ -203,6 +220,7 @@ fun DashboardAutoWatchBanner(
 fun AutoWatcherControlDeck(
   watcherState: WatcherRuntimeState,
   watcherConfig: WatcherConfig,
+  physics: PhysicsTelemetrySnapshot,
   onStartWatcher: () -> Unit,
   onTogglePause: () -> Unit,
   onStopWatcher: () -> Unit,
@@ -210,6 +228,8 @@ fun AutoWatcherControlDeck(
   onSelectRegion: (ScanRegionPreset) -> Unit,
   onSelectMode: (WatcherDetectionMode) -> Unit,
   onToggleFloatingHud: (Boolean) -> Unit,
+  onToggleAutoPredictBeforeDrop: (Boolean) -> Unit,
+  onToggleAutoAiOnSpin: (Boolean) -> Unit,
   onRequestOverlayPermission: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -217,7 +237,6 @@ fun AutoWatcherControlDeck(
     modifier = modifier.fillMaxWidth(),
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    // Primary Run / Status Card
     Card(
       colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
       border =
@@ -243,7 +262,12 @@ fun AutoWatcherControlDeck(
               style = MaterialTheme.typography.titleMedium,
             )
             Text(
-              text = watcherState.statusMessage,
+              text =
+                if (watcherState.isRunning && watcherState.isAppInForeground) {
+                  "Paused on WheelPulse — switch to your roulette app for pre-spin calls"
+                } else {
+                  watcherState.statusMessage
+                },
               style = MaterialTheme.typography.bodySmall,
               color =
                 if (watcherState.isRunning) EmeraldPrimary
@@ -260,7 +284,7 @@ fun AutoWatcherControlDeck(
               text =
                 when {
                   watcherState.isRunning && watcherState.isPaused -> "PAUSED"
-                  watcherState.isRunning -> "LIVE · ${watcherState.autoCaughtCount}"
+                  watcherState.isRunning -> "ARMED · ${watcherState.autoCaughtCount}"
                   else -> "IDLE"
                 },
               style = MaterialTheme.typography.labelMedium,
@@ -287,7 +311,7 @@ fun AutoWatcherControlDeck(
           ) {
             Icon(Icons.Filled.Visibility, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text(stringResource(R.string.start_auto_watch))
+            Text(stringResource(R.string.start_auto_watch), maxLines = 1, softWrap = false)
           }
         } else {
           Row(
@@ -296,30 +320,37 @@ fun AutoWatcherControlDeck(
           ) {
             OutlinedButton(
               onClick = onTogglePause,
+              contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
               modifier = Modifier.weight(1f).testTag("pause_auto_watcher_btn"),
             ) {
               Icon(
                 imageVector =
                   if (watcherState.isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
                 contentDescription = null,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(16.dp),
               )
               Spacer(Modifier.width(4.dp))
               Text(
-                if (watcherState.isPaused) stringResource(R.string.resume_auto_watch)
-                else stringResource(R.string.pause_auto_watch),
+                text =
+                  if (watcherState.isPaused) stringResource(R.string.resume_auto_watch)
+                  else stringResource(R.string.pause_auto_watch),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
               )
             }
             OutlinedButton(
               onClick = onUndoLast,
+              contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
               modifier = Modifier.weight(1f).testTag("undo_auto_watcher_btn"),
             ) {
-              Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = null, modifier = Modifier.size(18.dp))
+              Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = null, modifier = Modifier.size(16.dp))
               Spacer(Modifier.width(4.dp))
-              Text("Undo")
+              Text("Undo", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
             Button(
               onClick = onStopWatcher,
+              contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
               colors =
                 ButtonDefaults.buttonColors(
                   containerColor = CrimsonAlert.copy(alpha = 0.2f),
@@ -327,9 +358,9 @@ fun AutoWatcherControlDeck(
                 ),
               modifier = Modifier.weight(1f).testTag("stop_auto_watcher_btn"),
             ) {
-              Icon(Icons.Filled.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+              Icon(Icons.Filled.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
               Spacer(Modifier.width(4.dp))
-              Text("Stop")
+              Text("Stop", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
           }
         }
@@ -347,7 +378,7 @@ fun AutoWatcherControlDeck(
               )
               Spacer(Modifier.height(4.dp))
               val feed =
-                if (watcherState.recentRecognizedLabels.isEmpty()) "No numbers spotted yet"
+                if (watcherState.recentRecognizedLabels.isEmpty()) "Waiting for external table numbers…"
                 else watcherState.recentRecognizedLabels.joinToString(" · ")
               Text(
                 text = feed,
@@ -360,7 +391,7 @@ fun AutoWatcherControlDeck(
       }
     }
 
-    // Floating HUD Overlay Card
+    // Floating HUD, Pre-Spin Trigger & Table Tilt Inference Card
     Card(
       colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
       border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
@@ -368,7 +399,7 @@ fun AutoWatcherControlDeck(
     ) {
       Column(
         modifier = Modifier.fillMaxWidth().padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
         Row(
           modifier = Modifier.fillMaxWidth(),
@@ -389,9 +420,9 @@ fun AutoWatcherControlDeck(
               Text(
                 text =
                   if (watcherState.hasOverlayPermission) {
-                    "Shows live predictions on top of any roulette app"
+                    "Floats over your roulette table (auto-hides inside WheelPulse)"
                   } else {
-                    "Grant 'Display over other apps' to float predictions on screen"
+                    "Grant 'Display over other apps' to float pre-spin calls"
                   },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -411,6 +442,85 @@ fun AutoWatcherControlDeck(
             modifier = Modifier.fillMaxWidth().testTag("grant_overlay_btn"),
           ) {
             Text(stringResource(R.string.grant_overlay_permission))
+          }
+        }
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(Icons.Filled.Radar, contentDescription = null, tint = ChampagneGold)
+            Column {
+              Text(
+                text = "Predict Before Ball Drops",
+                style = MaterialTheme.typography.titleSmall,
+              )
+              Text(
+                text = "Auto-triggers Astra AI vision during ball orbit/decel BEFORE it lands",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+          Switch(
+            checked = watcherConfig.autoPredictBeforeDrop,
+            onCheckedChange = onToggleAutoPredictBeforeDrop,
+            modifier = Modifier.testTag("auto_prespin_switch"),
+          )
+        }
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = EmeraldPrimary)
+            Column {
+              Text(
+                text = "Refresh AI After Spin Lands",
+                style = MaterialTheme.typography.titleSmall,
+              )
+              Text(
+                text = "Updates baseline forecast as soon as each winning pocket is logged",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+          Switch(
+            checked = watcherConfig.autoAiOnSpin,
+            onCheckedChange = onToggleAutoAiOnSpin,
+            modifier = Modifier.testTag("auto_ai_spin_switch"),
+          )
+        }
+
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(Icons.Filled.Explore, contentDescription = null, tint = ChampagneGold)
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = "Roulette Table Tilt Inference",
+              style = MaterialTheme.typography.titleSmall,
+            )
+            Text(
+              text = "${physics.tableTiltSummary} (estimated from wheel drop sector & rim physics — ignores phone angle)",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
           }
         }
       }

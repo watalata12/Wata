@@ -89,6 +89,9 @@ fun DashboardScreen(
   onStopAutoWatcher: () -> Unit,
   onAskAiForecast: () -> Unit,
   onAiScanScreen: () -> Unit,
+  onAskAstraQuestion: (String) -> Unit,
+  onDismissAstraTactician: () -> Unit,
+  onDismissCloudError: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val snapshot = uiState.prediction
@@ -100,6 +103,37 @@ fun DashboardScreen(
       contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
       verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+      if (!uiState.cloudErrorMessage.isNullOrBlank()) {
+        item {
+          Surface(
+            color = CrimsonAlert.copy(alpha = 0.14f),
+            shape = MaterialTheme.shapes.medium,
+            border = BorderStroke(1.dp, CrimsonAlert.copy(alpha = 0.5f)),
+            modifier = Modifier.fillMaxWidth().testTag("cloud_error_banner"),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = uiState.cloudErrorMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = CrimsonAlert,
+                modifier = Modifier.weight(1f),
+              )
+              IconButton(onClick = onDismissCloudError) {
+                Icon(
+                  imageVector = Icons.Filled.Close,
+                  contentDescription = stringResource(R.string.close),
+                  tint = CrimsonAlert,
+                )
+              }
+            }
+          }
+        }
+      }
+
       // 1. Header Telemetry Strip
       item {
         Row(
@@ -176,16 +210,19 @@ fun DashboardScreen(
         }
       }
 
-      // 1b. Hero Next Spin Call Card (Gemini AI + Physics + Ensemble)
+      // 1b. Hero Next Spin Call Card (Astra AI + Physics + Ensemble)
       item {
         NextSpinCallCard(
           snapshot = snapshot,
           aiState = uiState.aiForecastState,
+          tacticianState = uiState.astraTacticianState,
           physics = uiState.physics,
           isWatcherRunning = uiState.watcherState.isRunning,
           onAskAiForecast = onAskAiForecast,
           onAiScanScreen = onAiScanScreen,
           onStartWatcher = onStartAutoWatcher,
+          onAskAstraQuestion = onAskAstraQuestion,
+          onDismissTactician = onDismissAstraTactician,
         )
       }
 

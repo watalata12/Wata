@@ -1,0 +1,95 @@
+{
+  "entities": {
+    "WheelSession": {
+      "title": "WheelSession",
+      "description": "A roulette wheel session profile belonging to an authenticated user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the roulette table or wheel profile (1..80 chars)."
+        },
+        "wheelType": {
+          "type": "string",
+          "enum": ["EUROPEAN", "AMERICAN"],
+          "description": "Roulette wheel pocket layout."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether this session is the user's currently active wheel session."
+        },
+        "simulationTest": {
+          "type": "boolean",
+          "description": "True if this session was generated as a 90-spin calibration test."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp written via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "name", "wheelType", "active", "simulationTest", "createdAt", "updatedAt"]
+    },
+    "SpinEntry": {
+      "title": "SpinEntry",
+      "description": "A single roulette spin outcome and optional physics telemetry inside a user session.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID (denormalized for local rule checks)."
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "Parent WheelSession document ID."
+        },
+        "pocketId": {
+          "type": "integer",
+          "description": "Pocket ID (0..36, or 37 for 00)."
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["CW", "CCW"],
+          "description": "Wheel spin direction."
+        },
+        "wheelRpm": {
+          "type": "number",
+          "description": "Optional measured rotor angular speed in RPM."
+        },
+        "ballLapMs": {
+          "type": "number",
+          "description": "Optional measured ball lap interval in milliseconds."
+        },
+        "timestampMs": {
+          "type": "integer",
+          "description": "Client epoch milliseconds for ordering spins sequentially."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp written via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "sessionId", "pocketId", "direction", "timestampMs", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/WheelSession" },
+      "description": "User-scoped roulette wheel sessions."
+    },
+    "/users/{userId}/sessions/{sessionId}/spins/{spinId}": {
+      "schema": { "$ref": "#/entities/SpinEntry" },
+      "description": "Chronological spin outcomes and telemetry inside a wheel session."
+    }
+  }
+}

@@ -2,15 +2,20 @@ package com.example
 
 import com.example.ai.GeminiPredictorRepository
 import com.example.data.WheelRepository
+import com.example.engine.RoulettePredictorEngine
+import com.example.engine.SpinDirection
+import com.example.engine.SpinObservation
 import com.example.engine.WheelGeometry
 import com.example.engine.WheelType
 import com.example.watcher.NumberOcrParser
 import com.example.watcher.OcrTextElement
 import com.example.watcher.ParsedPocketToken
 import com.example.watcher.SpinStreamDetector
+import com.example.watcher.TableTiltEstimator
 import com.example.watcher.WatcherDetectionMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SpinStreamDetectorTest {
@@ -136,5 +141,54 @@ class SpinStreamDetectorTest {
     assertEquals(36, GeminiPredictorRepository.parsePocketLabel(" 36 ", WheelType.EUROPEAN))
     assertNull(GeminiPredictorRepository.parsePocketLabel("37", WheelType.EUROPEAN))
     assertNull(GeminiPredictorRepository.parsePocketLabel("abc", WheelType.EUROPEAN))
+  }
+
+  @Test
+  fun `self ui marker detector and status bar exclusion filter non-table numbers`() {
+    assertEquals(true, NumberOcrParser.looksLikeSelfUi("WheelPulse Table 1 NEXT NUMBER"))
+    assertEquals(true, NumberOcrParser.looksLikeSelfUi("Astra AI · 44 spins Significant Bias"))
+    assertEquals(false, NumberOcrParser.looksLikeSelfUi("Winning Number 17 Red"))
+
+    val elements =
+      listOf(
+        OcrTextElement("27", 900f, 12f, 950f, 40f), // system status bar battery % region
+        OcrTextElement("19", 400f, 220f, 450f, 280f), // real table number
+      )
+    val filtered =
+      NumberOcrParser.parseElements(
+        elements = elements,
+        allowDoubleZero = false,
+        minTopY = 80f,
+      )
+    assertEquals(listOf(19), filtered.map { it.pocketId })
+  }
+
+  @Test
+  fun `table tilt estimator calibrates flat with few spins and detects drop-zone tilt`() {
+    val idleEstimate = TableTiltEstimator.inferFromWheelDistribution(snapshot = null)
+    assertEquals(0.0, idleEstimate.tiltDeg, 0.001)
+    assertTrue(idleEstimate.summary.contains("Flat", ignoreCase = true))
+
+    // European sector clustered tightly around 0 / 32 / 15 / 26 / 3
+    val biasedPockets = listOf(0, 32, 15, 26, 3, 0, 32, 15, 19, 26, 0, 32, 15, 4, 21, 0, 32, 15, 26, 35)
+    val observations =
+      biasedPockets.mapIndexed { idx, id ->
+        SpinObservation(
+          id = idx.toLong() + 1L,
+          pocketId = id,
+          direction = SpinDirection.CW,
+          timestampMs = 1_000_000L + idx * 10_000L,
+        )
+      }
+    val snapshot =
+      RoulettePredictorEngine.analyze(
+        wheelType = WheelType.EUROPEAN,
+        spins = observations,
+        activeDirection = SpinDirection.CW,
+      )
+
+    val tiltedEstimate = TableTiltEstimator.inferFromWheelDistribution(snapshot = snapshot)
+    assertTrue("Expected table tilt > 0.35 deg, got ${tiltedEstimate.tiltDeg}", tiltedEstimate.tiltDeg > 0.35)
+    assertTrue("Expected target arc in summary, got ${tiltedEstimate.summary}", tiltedEstimate.summary.contains("#"))
   }
 }

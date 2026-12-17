@@ -27,13 +27,36 @@ data class ParsedPocketToken(
 
 object NumberOcrParser {
 
-  private val DISALLOWED_ATTACHED_CHARS = setOf('$', '€', '£', '¥', '₹', '%', '.', ':', '/', 'x', 'X', '×', '+', '-')
+  private val DISALLOWED_ATTACHED_CHARS =
+    setOf('$', '€', '£', '¥', '₹', '%', '°', '#', '.', ':', '/', 'x', 'X', '×', '+', '-')
   private val SEPARATORS = Regex("[\\s,|;\\[\\]()]+")
+  private val SELF_APP_MARKERS =
+    listOf(
+      "wheelpulse",
+      "next number",
+      "watching screen",
+      "astra ai",
+      "ask gemini",
+      "ask astra",
+      "ai scan screen",
+      "live reader",
+      "significant bias",
+      "bias diagnostics",
+    )
+
+  /**
+   * Returns true when recognized screen text looks like WheelPulse's own UI so we never self-scan.
+   */
+  fun looksLikeSelfUi(fullRecognizedText: String): Boolean {
+    if (fullRecognizedText.isBlank()) return false
+    val lower = fullRecognizedText.lowercase()
+    return SELF_APP_MARKERS.any { marker -> marker in lower }
+  }
 
   /**
    * Extracts valid roulette pocket numbers (0..36, and 00 when [allowDoubleZero] is true)
-   * from OCR elements, filtering out prices, multipliers, clocks, percentages, and elements
-   * inside the optional [exclusionRect] (used to ignore our own Floating HUD).
+   * from OCR elements, filtering out prices, multipliers, clocks, percentages, system status
+   * bar entries, and elements inside the optional [exclusionRect] (Floating HUD).
    */
   fun parseElements(
     elements: List<OcrTextElement>,
@@ -42,10 +65,15 @@ object NumberOcrParser {
     excludeTop: Float? = null,
     excludeRight: Float? = null,
     excludeBottom: Float? = null,
+    minTopY: Float = 0f,
   ): List<ParsedPocketToken> {
     val results = mutableListOf<ParsedPocketToken>()
 
     for (element in elements) {
+      if (minTopY > 0f && element.centerY < minTopY) {
+        continue
+      }
+
       if (
         excludeLeft != null &&
           excludeTop != null &&
@@ -97,7 +125,7 @@ object NumberOcrParser {
       return if (allowDoubleZero) WheelGeometry.DOUBLE_ZERO_ID else null
     }
 
-    // Reject padded tokens like "05" or "00" handled above
+    // Reject padded tokens like "05"
     if (token.length == 2 && token.startsWith('0')) return null
 
     val value = token.toIntOrNull() ?: return null
