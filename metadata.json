@@ -1,0 +1,8 @@
+{
+  "name": "Remix WheelPulse",
+  "description": "Mathematical and machine-learning roulette wheel bias analyzer, live rotor-ball timing reader, and probability dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">WheelPulse</string>
+    <string name="log_spin">Log Spin</string>
+    <string name="log_spin_title">Log Spin Outcome</string>
+    <string name="toggle_spin_direction">Toggle spin direction</string>
+    <string name="undo_spin">Undo last spin</string>
+    <string name="empty_spins_ticker">No spins logged yet — tap Log Spin to begin tracking.</string>
+    <string name="wheel_heatmap_title">Wheel Probability Heatmap</string>
+    <string name="tap_pocket_hint">Tap any pocket to inspect</string>
+    <string name="quickstart_title">Ready for Live Telemetry</string>
+    <string name="quickstart_body">Log real wheel outcomes via the number pad or Live Reader, or run a 90-spin biased wheel calibration test.</string>
+    <string name="test_tilted_wheel">Test Biased Wheel</string>
+    <string name="predicted_outcomes_title">ML Predicted Outcomes</string>
+    <string name="live_tap">Live Tap</string>
+    <string name="bias_diagnostics_title">Statistical Bias Diagnostics</string>
+    <string name="close">Close</string>
+    <string name="live_reader_title">Live Rotor &amp; Ball Reader</string>
+    <string name="live_reader_subtitle">Real-time angular velocity &amp; deceleration solver</string>
+    <string name="reset">Reset</string>
+    <string name="log_actual_spin">Other #</string>
+    <string name="analytics_title">Probability Analytics</string>
+    <string name="sessions_title">Wheel Sessions</string>
+    <string name="active_session">Active wheel session</string>
+    <string name="delete_session">Delete wheel session</string>
+</resources>
