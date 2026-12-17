@@ -56,7 +56,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
@@ -65,11 +64,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.ai.configureAppCheck
-import com.example.ai.ensureFirebaseInitialized
-import com.example.auth.AuthScreen
-import com.example.auth.authStateFlow
-import com.example.auth.signOutUser
 import com.example.data.WheelRepository
 import com.example.ui.AppTab
 import com.example.ui.AstraAiClient
@@ -85,75 +79,23 @@ import com.example.watcher.ScanRegionPreset
 import com.example.watcher.ScreenWatcherBus
 import com.example.watcher.ScreenWatcherService
 import com.example.watcher.WatcherDetectionMode
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
-
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    configureAppCheck(this, intent)
     enableEdgeToEdge()
 
     setContent {
       WheelPulseTheme {
-        val firebaseReady = remember { ensureFirebaseInitialized(applicationContext) }
-        if (!firebaseReady) {
-          FirebaseConfigMissingScreen()
-        } else {
-          val auth = Firebase.auth
-          val currentUser by
-            auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
-          val user = currentUser
-          if (user == null) {
-            AuthScreen(onAuthSuccess = {})
-          } else {
-            key(user.uid) {
-              AuthenticatedWheelPulseRoot(user = user)
-            }
-          }
-        }
+        WheelPulseRoot()
       }
     }
   }
 }
 
 @Composable
-private fun FirebaseConfigMissingScreen() {
-  Scaffold(
-    modifier = Modifier.fillMaxSize(),
-    containerColor = MaterialTheme.colorScheme.background,
-  ) { innerPadding ->
-    Box(
-      modifier = Modifier.fillMaxSize().padding(innerPadding).padding(24.dp),
-      contentAlignment = Alignment.Center,
-    ) {
-      Column(
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-      ) {
-        Text(
-          text = "Firebase Configuration Missing",
-          style = MaterialTheme.typography.headlineSmall,
-          color = MaterialTheme.colorScheme.error,
-        )
-        Text(
-          text =
-            "This APK was built without app/google-services.json. Download the APK directly from AI Studio's Settings → Generate APK menu or configure the GOOGLE_SERVICES_JSON secret in GitHub Actions.",
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-      }
-    }
-  }
-}
-
-@Composable
-private fun AuthenticatedWheelPulseRoot(user: FirebaseUser) {
+private fun WheelPulseRoot() {
   val viewModel: WheelViewModel =
     viewModel(
-      key = user.uid,
       factory =
         viewModelFactory {
           initializer {
@@ -161,11 +103,8 @@ private fun AuthenticatedWheelPulseRoot(user: FirebaseUser) {
               checkNotNull(this[APPLICATION_KEY]) {
                 "APPLICATION_KEY missing from CreationExtras"
               }
-            val databaseId = app.getString(R.string.firestore_database_id)
-            val db = FirebaseFirestore.getInstance(databaseId)
             WheelViewModel(
-              repository = WheelRepository(db),
-              currentUserId = user.uid,
+              repository = WheelRepository(app.applicationContext),
               aiClient = AstraAiClient(app.applicationContext),
             )
           }
@@ -176,7 +115,6 @@ private fun AuthenticatedWheelPulseRoot(user: FirebaseUser) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
   val scope = rememberCoroutineScope()
-  val credentialManager = remember(context) { CredentialManager.create(context) }
 
   val projectionLauncher =
     rememberLauncherForActivityResult(
@@ -270,18 +208,6 @@ private fun AuthenticatedWheelPulseRoot(user: FirebaseUser) {
 
   WheelPulseApp(
     uiState = uiState,
-    userEmail = user.email ?: user.displayName,
-    onSignOut = {
-      signOutUser(
-        credentialManager = credentialManager,
-        scope = scope,
-        onBeforeSignOut = {
-          if (ScreenWatcherBus.state.value.isRunning) {
-            context.startService(ScreenWatcherService.buildStopIntent(context))
-          }
-        },
-      )
-    },
     onDismissCloudError = viewModel::dismissCloudError,
     onSelectTab = viewModel::selectTab,
     onOpenNumberPad = viewModel::openNumberPad,

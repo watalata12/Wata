@@ -39,8 +39,6 @@ import com.example.engine.RoulettePredictorEngine
 import com.example.engine.SpinDirection
 import com.example.engine.SpinObservation
 import com.example.engine.WheelType
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
@@ -304,11 +302,9 @@ class ScreenWatcherService : Service() {
     predictionSyncJob?.cancel()
     predictionSyncJob =
       serviceScope.launch {
-        val uid = Firebase.auth.currentUser?.uid
-        if (uid.isNullOrBlank()) return@launch
-        repository.observeActiveSession(uid).collectLatest { session ->
+        repository.observeActiveSession().collectLatest { session ->
           if (session == null) return@collectLatest
-          repository.observeSpinsForSession(uid, session.id).collectLatest { spins ->
+          repository.observeSpinsForSession(session.id).collectLatest { spins ->
             val snapshot =
               RoulettePredictorEngine.analyze(
                 wheelType = session.wheelType,
@@ -372,9 +368,7 @@ class ScreenWatcherService : Service() {
     scanJob?.cancel()
     scanJob =
       serviceScope.launch {
-        if (!Firebase.auth.currentUser?.uid.isNullOrBlank()) {
-          repository.ensureActiveSession()
-        }
+        repository.ensureActiveSession()
         var frameCounter = 0
         while (isActive) {
           val cfg = ScreenWatcherBus.config.value
@@ -498,9 +492,7 @@ class ScreenWatcherService : Service() {
         return
       }
 
-      val uid = Firebase.auth.currentUser?.uid
-      val activeSession =
-        if (!uid.isNullOrBlank()) repository.observeActiveSession(uid).first() else null
+      val activeSession = repository.observeActiveSession().first()
       val allowDoubleZero = activeSession?.wheelType == WheelType.AMERICAN
 
       val scaleX = screenWidthPx.toFloat() / fullFrame.width.toFloat()
@@ -565,8 +557,8 @@ class ScreenWatcherService : Service() {
           )
         }
 
-        if (cfg.autoAiOnSpin && !uid.isNullOrBlank()) {
-          val updatedSpins = repository.observeActiveSpins(uid).first()
+        if (cfg.autoAiOnSpin && activeSession != null) {
+          val updatedSpins = repository.observeActiveSpins().first()
           val snapshot =
             RoulettePredictorEngine.analyze(
               wheelType = activeSession.wheelType,
@@ -666,12 +658,9 @@ class ScreenWatcherService : Service() {
 
         ScreenWatcherBus.publishAiState(AiForecastState.Loading)
         try {
-          val uid = Firebase.auth.currentUser?.uid
-          val activeSession =
-            if (!uid.isNullOrBlank()) repository.observeActiveSession(uid).first() else null
+          val activeSession = repository.observeActiveSession().first()
           val wheelType = activeSession?.wheelType ?: WheelType.EUROPEAN
-          val existingSpins =
-            if (!uid.isNullOrBlank()) repository.observeActiveSpins(uid).first() else emptyList()
+          val existingSpins = repository.observeActiveSpins().first()
           val physics = ScreenWatcherBus.physics.value
 
           val scanResult =
@@ -815,8 +804,7 @@ class ScreenWatcherService : Service() {
 
   private fun undoLastSpin() {
     serviceScope.launch {
-      val uid = Firebase.auth.currentUser?.uid ?: return@launch
-      val activeSession = repository.observeActiveSession(uid).first() ?: return@launch
+      val activeSession = repository.observeActiveSession().first() ?: return@launch
       repository.undoLastSpin(activeSession.id)
       ScreenWatcherBus.updateState {
         it.copy(

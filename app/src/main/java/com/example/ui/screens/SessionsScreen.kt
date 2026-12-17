@@ -80,7 +80,7 @@ fun SessionsScreen(
         )
       }
 
-      // Firebase Cloud Sync & Account Card
+      // Local Storage & Telemetry Card
       item {
         Card(
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -89,48 +89,24 @@ fun SessionsScreen(
         ) {
           Row(
             modifier = Modifier.fillMaxWidth().padding(14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
           ) {
-            Row(
-              modifier = Modifier.weight(1f),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-              Icon(
-                imageVector = Icons.Filled.CloudDone,
-                contentDescription = null,
-                tint = EmeraldPrimary,
-              )
-              Column {
-                Text(
-                  text = "Firebase Cloud Sync Active",
-                  style = MaterialTheme.typography.titleSmall,
-                  color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                  text = userEmail ?: "Google Account Connected",
-                  style = MaterialTheme.typography.bodySmall,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                )
-              }
-            }
-            OutlinedButton(
-              onClick = onSignOut,
-              modifier = Modifier.testTag("sign_out_btn"),
-            ) {
-              Icon(
-                imageVector = Icons.AutoMirrored.Filled.Logout,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp),
-              )
-              Spacer(Modifier.width(6.dp))
+            Icon(
+              imageVector = Icons.Filled.CheckCircle,
+              contentDescription = null,
+              tint = EmeraldPrimary,
+            )
+            Column {
               Text(
-                text = "Sign Out",
-                maxLines = 1,
-                softWrap = false,
+                text = "Local Wheel Database",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = "Fast on-device Room storage · 100% private & offline ready",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
           }

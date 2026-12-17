@@ -26,7 +26,6 @@ import com.example.watcher.TableTiltEstimator
 import com.example.watcher.WatcherConfig
 import com.example.watcher.WatcherDetectionMode
 import com.example.watcher.WatcherRuntimeState
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -113,7 +112,6 @@ class AstraAiClient(context: Context) {
 
 class WheelViewModel(
   private val repository: WheelRepository,
-  private val currentUserId: String,
   private val aiClient: AstraAiClient,
 ) : ViewModel() {
 
@@ -131,32 +129,17 @@ class WheelViewModel(
   init {
     viewModelScope.launch {
       repository.ensureActiveSession().onFailure { err ->
-        cloudErrorMessage.value = err.localizedMessage ?: "Failed to sync Firestore sessions."
+        cloudErrorMessage.value = err.localizedMessage ?: "Failed to initialize wheel session."
       }
       isInitialized.value = true
     }
   }
 
-  private fun <T> Flow<T>.captureFirestoreStreamErrors(
-    fallbackValue: T,
-    streamLabel: String,
-  ): Flow<T> = catch { error ->
-    val firestoreError =
-      generateSequence(error) { it.cause }
-        .filterIsInstance<FirebaseFirestoreException>()
-        .firstOrNull()
-    if (firestoreError == null && error is CancellationException) throw error
-    val rootError = firestoreError ?: error
-    Log.w(TAG, "Error observing $streamLabel", rootError)
-    cloudErrorMessage.value = rootError.localizedMessage ?: "Failed to sync $streamLabel."
-    emit(fallbackValue)
-  }
-
   private val telemetryBundle =
     combine(
-      repository.observeSessions(currentUserId).captureFirestoreStreamErrors(emptyList(), "sessions"),
-      repository.observeActiveSession(currentUserId).captureFirestoreStreamErrors(null, "active session"),
-      repository.observeActiveSpins(currentUserId).captureFirestoreStreamErrors(emptyList(), "spin log"),
+      repository.observeSessions().catch { emit(emptyList()) },
+      repository.observeActiveSession().catch { emit(null) },
+      repository.observeActiveSpins().catch { emit(emptyList()) },
       activeDirection,
       liveReaderState,
     ) { sessions, active, spins, dir, live ->
