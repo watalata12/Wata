@@ -111,12 +111,12 @@ fun NextSpinCallCard(
   Card(
     modifier = modifier.fillMaxWidth(),
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-    border = BorderStroke(1.5.dp, ChampagneGold.copy(alpha = 0.75f)),
+    border = BorderStroke(2.dp, ChampagneGold),
     shape = MaterialTheme.shapes.large,
   ) {
     Column(
       modifier = Modifier.fillMaxWidth().padding(16.dp),
-      verticalArrangement = Arrangement.spacedBy(12.dp),
+      verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
       Row(
         modifier = Modifier.fillMaxWidth(),
@@ -124,7 +124,6 @@ fun NextSpinCallCard(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Row(
-          modifier = Modifier.weight(1f),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -132,39 +131,33 @@ fun NextSpinCallCard(
             imageVector = Icons.Filled.AutoAwesome,
             contentDescription = null,
             tint = ChampagneGold,
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(20.dp),
           )
           Text(
-            text =
-              if (readyForecast != null) "ASTRA AI · PRE-SPIN 1-NUMBER"
-              else "PRE-SPIN CALL (BEFORE DROP)",
-            style = MaterialTheme.typography.labelLarge,
+            text = "ASTRA 6.3 · DEFINITIVE NUMBER",
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
             color = ChampagneGold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
           )
         }
 
         Surface(
-          color = EmeraldPrimary.copy(alpha = 0.16f),
+          color = EmeraldPrimary.copy(alpha = 0.2f),
           shape = MaterialTheme.shapes.small,
         ) {
           Text(
-            text = "$confidencePct% SIGNAL",
-            style = MaterialTheme.typography.labelMedium,
+            text = "$confidencePct% CERTAINTY",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
             color = EmeraldPrimary,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
           )
         }
       }
 
-      // Single-Number Giant Hero Badge + Live Table Physics Summary
+      // Giant Hero Number & Direct Assessment
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(20.dp),
       ) {
         val heroBg =
           when (primaryPocket.color) {
@@ -175,13 +168,13 @@ fun NextSpinCallCard(
         Surface(
           color = heroBg,
           shape = CircleShape,
-          border = BorderStroke(3.dp, ChampagneGold),
-          modifier = Modifier.size(82.dp),
+          border = BorderStroke(4.dp, ChampagneGold),
+          modifier = Modifier.size(96.dp),
         ) {
           Box(contentAlignment = Alignment.Center) {
             Text(
               text = primaryPocket.displayLabel,
-              style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.ExtraBold),
+              style = MaterialTheme.typography.displayMedium.copy(fontWeight = FontWeight.ExtraBold),
               color = Color.White,
             )
           }
@@ -191,20 +184,23 @@ fun NextSpinCallCard(
           modifier = Modifier.weight(1f),
           verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+          Text(
+            text = "PLAY NUMBER ${primaryPocket.displayLabel} (${primaryPocket.color.name})",
+            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+          Text(
+            text = "Assessed across ${snapshot.totalSpins} spins, ball RPM, bounce impulse, table tilt & Dirichlet-Bayes inference.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
           if (lastHitPocketId != null) {
             val lastHitPocket = WheelGeometry.pocketById(wheelType, lastHitPocketId)
-            PhysicsMetricRow("Last Hit", "#${lastHitPocket.displayLabel} (${lastHitPocket.color.name})")
-          }
-          PhysicsMetricRow("Ball Speed", speedSummary)
-          PhysicsMetricRow("Bounces", bounceSummary)
-          PhysicsMetricRow("Table Tilt", tableTiltText)
-          PhysicsMetricRow("Bias Data", "${snapshot.totalSpins} spins · ${snapshot.biasVerdict.title}")
-          if (readyForecast != null && readyForecast.sectorReadNote.isNotBlank()) {
-            val dropNote =
-              if (readyForecast.dropWindowSec > 0.2) {
-                " · Drop ~${String.format("%.1fs", readyForecast.dropWindowSec)}"
-              } else ""
-            PhysicsMetricRow("Astra Arc", "${readyForecast.sectorReadNote}$dropNote")
+            Text(
+              text = "Last hit: #${lastHitPocket.displayLabel} (${lastHitPocket.color.name})",
+              style = MaterialTheme.typography.labelMedium,
+              color = ChampagneGold,
+            )
           }
         }
       }
