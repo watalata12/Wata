@@ -72,6 +72,9 @@ object ScreenWatcherBus {
   private val _aiState = MutableStateFlow<AiForecastState>(AiForecastState.Idle)
   val aiState: StateFlow<AiForecastState> = _aiState.asStateFlow()
 
+  private val _physics = MutableStateFlow(PhysicsTelemetrySnapshot())
+  val physics: StateFlow<PhysicsTelemetrySnapshot> = _physics.asStateFlow()
+
   @Volatile
   var hudExclusionRect: RectF? = null
 
@@ -89,5 +92,9 @@ object ScreenWatcherBus {
 
   fun publishAiState(state: AiForecastState) {
     _aiState.value = state
+  }
+
+  fun publishPhysics(telemetry: PhysicsTelemetrySnapshot) {
+    _physics.value = telemetry
   }
 }

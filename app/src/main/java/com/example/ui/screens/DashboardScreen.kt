@@ -176,11 +176,12 @@ fun DashboardScreen(
         }
       }
 
-      // 1b. Hero Next Spin Call Card (Gemini AI + Ensemble)
+      // 1b. Hero Next Spin Call Card (Gemini AI + Physics + Ensemble)
       item {
         NextSpinCallCard(
           snapshot = snapshot,
           aiState = uiState.aiForecastState,
+          physics = uiState.physics,
           isWatcherRunning = uiState.watcherState.isRunning,
           onAskAiForecast = onAskAiForecast,
           onAiScanScreen = onAiScanScreen,

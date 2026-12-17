@@ -6,6 +6,7 @@ import com.example.engine.PredictionSnapshot
 import com.example.engine.SpinObservation
 import com.example.engine.WheelGeometry
 import com.example.engine.WheelType
+import com.example.watcher.PhysicsTelemetrySnapshot
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -27,10 +28,8 @@ import org.json.JSONObject
 data class GeminiSpinForecast(
   val primaryPocketId: Int,
   val primaryLabel: String,
-  val backupPocketIds: List<Int>,
-  val backupLabels: List<String>,
-  val sectorCall: String,
-  val outsideCall: String,
+  val ballSpeedAssessment: String,
+  val bounceAndAngleAssessment: String,
   val confidencePercent: Int,
   val reason: String,
   val updatedAtMs: Long = System.currentTimeMillis(),
@@ -73,17 +72,18 @@ object GeminiPredictorRepository {
     Schema.obj(
       properties =
         mapOf(
-          "primaryNumber" to
-            Schema.string(description = "Top single roulette pocket pick ('0'..'36' or '00')"),
-          "backupNumbers" to
-            Schema.array(
-              items = Schema.string(),
-              description = "4 complementary backup pocket numbers around the target wheel zone",
+          "targetNumber" to
+            Schema.string(
+              description = "Single highest-probability pocket number ('0'..'36' or '00')",
             ),
-          "sectorCall" to
-            Schema.string(description = "Short wheel sector call such as '17 ± 2 · Voisins'"),
-          "outsideCall" to
-            Schema.string(description = "Short outside call such as 'RED · HIGH'"),
+          "ballSpeedNote" to
+            Schema.string(
+              description = "Short reading of ball velocity & rotor pace (e.g. 'Decelerating · 24 RPM')",
+            ),
+          "bounceAndAngleNote" to
+            Schema.string(
+              description = "Short reading of ball bounce/scatter & table tilt angle",
+            ),
           "confidencePercent" to
             Schema.integer(
               description = "Honest statistical confidence percentage between 5 and 95",
@@ -91,7 +91,7 @@ object GeminiPredictorRepository {
           "reason" to
             Schema.string(
               description =
-                "1-2 concise plain-English sentences explaining the math/bias signal; note honestly if sample is uniform or small",
+                "1-2 concise plain-English sentences explaining why this single number was chosen",
             ),
         ),
     )
@@ -108,31 +108,33 @@ object GeminiPredictorRepository {
             ),
           "latestResult" to
             Schema.string(
-              description = "Most prominent current winning number shown on screen, if visible",
-              nullable = true,
+              description = "Current prominent winning number shown on screen if visible, otherwise empty string",
             ),
-          "primaryNumber" to
-            Schema.string(description = "Top single next-spin pocket pick ('0'..'36' or '00')"),
-          "backupNumbers" to
-            Schema.array(
-              items = Schema.string(),
-              description = "4 complementary backup pocket numbers",
+          "targetNumber" to
+            Schema.string(
+              description = "Single highest-probability next-spin pocket number ('0'..'36' or '00')",
             ),
-          "sectorCall" to Schema.string(description = "Short wheel sector call"),
-          "outsideCall" to Schema.string(description = "Short outside call"),
+          "ballSpeedNote" to
+            Schema.string(
+              description = "Visual reading of ball speed, rotor rotation, and drop timing across frames",
+            ),
+          "bounceAndAngleNote" to
+            Schema.string(
+              description = "Visual + sensor reading of ball bounce/deflector jump and table tilt angle",
+            ),
           "confidencePercent" to
             Schema.integer(description = "Honest statistical confidence between 5 and 95"),
           "reason" to
-            Schema.string(description = "1-2 concise sentences explaining what was read and predicted"),
+            Schema.string(description = "1-2 concise sentences explaining this single-number call"),
         ),
       optionalProperties = listOf("latestResult"),
     )
 
   private val systemPrompt =
-    "You are WheelPulse AI, a precision roulette telemetry and probability analyst. " +
-      "Analyze observed spin sequences, Bayesian/EWMA/Markov sector scores, and wheel geometry " +
-      "to suggest the highest-signal next-spin pocket and 4 neighboring backup pockets. " +
-      "Be strictly honest: never claim guaranteed wins on random/RNG wheels; reflect true statistical confidence."
+    "You are WheelPulse AI, an advanced roulette kinematics, visual wheel-tracking, and bias analyst. " +
+      "You analyze ball orbit velocity, rotor angular speed, deflector bounce/jump scatter, table tilt angle, " +
+      "and Bayesian/EWMA/Markov statistical bias to output ONE SINGLE target pocket number. " +
+      "Be concise and honest: never guarantee outcomes on random/RNG wheels."
 
   private fun buildForecastModel(modelName: String, level: ThinkingLevel): GenerativeModel =
     Firebase.ai.generativeModel(
@@ -215,6 +217,7 @@ object GeminiPredictorRepository {
   suspend fun predictNextSpin(
     snapshot: PredictionSnapshot,
     recentSpins: List<SpinObservation>,
+    physics: PhysicsTelemetrySnapshot = PhysicsTelemetrySnapshot(),
   ): GeminiSpinForecast {
     val wheelType = snapshot.wheelType
     val recentLabels =
@@ -227,24 +230,17 @@ object GeminiPredictorRepository {
         "${item.pocket.displayLabel}(${String.format("%.2f%%", item.ensembleProb * 100)}, obs=${item.observedCount}, lift=${String.format("%.2fx", item.liftOverUniform)})"
       }
 
-    val sectorSummary =
-      snapshot.sectorStats.joinToString(", ") { s ->
-        "${s.title}: obs=${s.observedCount}/${String.format("%.1f", s.expectedCount)} (z=${String.format("%.2f", s.zScore)})"
-      }
-
     val prompt =
       """
       Wheel: ${wheelType.label} (${wheelType.pocketCount} pockets)
       Total logged spins: ${snapshot.totalSpins}
       Recent spins (newest first): ${if (recentLabels.isEmpty()) "None yet" else recentLabels.joinToString(", ")}
-      Math Ensemble Top 5: $topEnsemble
-      Best 5-Pocket Cluster: ${snapshot.recommendedCenter.displayLabel} ± 2 (${snapshot.recommendedNeighbors.joinToString(", ") { it.displayLabel }}) prob=${String.format("%.1f%%", snapshot.neighborClusterProbability * 100)}
-      Recommended Call Sector: ${snapshot.recommendedCallSector.callSector.title}
-      Bias Diagnostics: verdict=${snapshot.biasVerdict.title}, chi2Sector=${String.format("%.2f", snapshot.chiSquareSector)}, pSector=${String.format("%.3f", snapshot.pValueSector)}, KL=${String.format("%.4f", snapshot.klDivergence)}
-      6-Sector Z-Scores: $sectorSummary
-      Outside probabilities: Red=${String.format("%.1f%%", snapshot.outsideBets.redProb * 100)}, Black=${String.format("%.1f%%", snapshot.outsideBets.blackProb * 100)}, High=${String.format("%.1f%%", snapshot.outsideBets.highProb * 100)}, Low=${String.format("%.1f%%", snapshot.outsideBets.lowProb * 100)}
+      Math Ensemble Top Candidates: $topEnsemble
+      Bias Diagnostics: verdict=${snapshot.biasVerdict.title}, chi2Sector=${String.format("%.2f", snapshot.chiSquareSector)}, pSector=${String.format("%.3f", snapshot.pValueSector)}
+      Screen Motion Physics: state=${physics.estimatedBallSpeedLabel}, ballMotionEnergy=${String.format("%.2f", physics.ballMotionEnergy)}, rotorMotionEnergy=${String.format("%.2f", physics.rotorMotionEnergy)}, bounceImpulse=${String.format("%.2f", physics.bounceImpulseIndex)}
+      Table Angle Sensor: tilt=${String.format("%.1f", physics.tableTiltDeg)} deg, azimuth=${String.format("%.0f", physics.tableTiltAzimuthDeg)} deg
 
-      Produce the next-spin forecast JSON grounded in these mathematical signals.
+      Select ONE SINGLE targetNumber for the next spin using all physics, tilt, and statistical signals.
       """.trimIndent()
 
     val jsonString =
@@ -264,10 +260,13 @@ object GeminiPredictorRepository {
   }
 
   suspend fun analyzeScreenAndPredict(
-    bitmap: Bitmap,
+    frames: List<Bitmap>,
     wheelType: WheelType,
     existingSpins: List<SpinObservation>,
+    physics: PhysicsTelemetrySnapshot,
   ): GeminiVisionScanResult {
+    require(frames.isNotEmpty()) { "At least one screen frame is required." }
+
     val existingLabels =
       existingSpins.takeLast(20).reversed().map { spin ->
         if (spin.pocketId == WheelGeometry.DOUBLE_ZERO_ID) "00" else spin.pocketId.toString()
@@ -275,15 +274,25 @@ object GeminiPredictorRepository {
 
     val promptText =
       """
-      Examine this Android screen image from a roulette table or stream (${wheelType.label}).
-      Ignore any floating 'WheelPulse' / 'NEXT CALL' overlay card if visible.
+      Examine these ${frames.size} sequential screen frame(s) (~400ms apart, oldest to newest) of a roulette table (${wheelType.label}).
+      Ignore any floating 'WheelPulse' / 'NEXT NUMBER' overlay card if visible.
+      Measured device & motion sensors:
+      - Motion phase: ${physics.estimatedBallSpeedLabel} (ballEnergy=${String.format("%.2f", physics.ballMotionEnergy)}, rotorEnergy=${String.format("%.2f", physics.rotorMotionEnergy)})
+      - Deflector bounce/jump impulse: ${String.format("%.2f", physics.bounceImpulseIndex)}
+      - Table tilt sensor: ${String.format("%.1f", physics.tableTiltDeg)} deg @ ${String.format("%.0f", physics.tableTiltAzimuthDeg)} deg
+
+      Tasks:
       1. Extract ALL visible recent winning numbers / history strip numbers (newest to oldest).
-      2. Identify the current prominent winning result number if shown.
-      3. Given these already-logged recent numbers [${existingLabels.joinToString(", ")}], output your best next-spin prediction (primaryNumber + 4 backupNumbers + sectorCall + outsideCall + honest confidencePercent + concise reason).
+      2. Identify the current prominent winning result number if settled and visible.
+      3. Inspect ball speed & direction across frames, rotor movement, ball bounce/jump scatter, and table/camera angle.
+      4. Combine with already-logged recent spins [${existingLabels.joinToString(", ")}] and pick ONE SINGLE targetNumber.
       """.trimIndent()
 
     val promptContent = content {
-      image(bitmap)
+      frames.takeLast(3).forEachIndexed { idx, frame ->
+        text("Frame ${idx + 1}:")
+        image(frame)
+      }
       text(promptText)
     }
 
@@ -329,51 +338,28 @@ object GeminiPredictorRepository {
     wheelType: WheelType,
     fallbackSnapshot: PredictionSnapshot?,
   ): GeminiSpinForecast {
-    val defaultCenter = fallbackSnapshot?.recommendedCenter?.pocketId ?: 0
+    val defaultCenter =
+      fallbackSnapshot?.topPockets?.firstOrNull()?.pocket?.pocketId
+        ?: fallbackSnapshot?.recommendedCenter?.pocketId
+        ?: 0
     val primaryId =
-      parsePocketLabel(json.optString("primaryNumber"), wheelType) ?: defaultCenter
+      parsePocketLabel(json.optString("targetNumber"), wheelType) ?: defaultCenter
     val primaryLabel = formatPocketLabel(primaryId)
 
-    val backupArray = json.optJSONArray("backupNumbers")
-    val parsedBackups =
-      buildList {
-        if (backupArray != null) {
-          for (i in 0 until backupArray.length()) {
-            parsePocketLabel(backupArray.optString(i), wheelType)?.let { id ->
-              if (id != primaryId && id !in this) add(id)
-            }
-          }
-        }
-      }
-
-    val finalBackups =
-      if (parsedBackups.size >= 4) {
-        parsedBackups.take(4)
-      } else {
-        val neighbors =
-          WheelGeometry.neighbors(wheelType, primaryId, radius = 2)
-            .map { it.pocketId }
-            .filter { it != primaryId }
-        (parsedBackups + neighbors).distinct().take(4)
-      }
-
-    val sectorCall =
-      json.optString("sectorCall").takeIf { it.isNotBlank() }
-        ?: "$primaryLabel ± 2 · ${WheelGeometry.callSectorForPocket(primaryId).title}"
-    val outsideCall =
-      json.optString("outsideCall").takeIf { it.isNotBlank() } ?: "Balanced Table"
+    val speedNote =
+      json.optString("ballSpeedNote").takeIf { it.isNotBlank() } ?: "Standard orbit"
+    val bounceNote =
+      json.optString("bounceAndAngleNote").takeIf { it.isNotBlank() } ?: "Normal scatter"
     val confidence = json.optInt("confidencePercent", 15).coerceIn(5, 95)
     val reason =
       json.optString("reason").takeIf { it.isNotBlank() }
-        ?: "Combined Bayesian spatial smoothing, recency weighting, and wheel sector geometry."
+        ?: "Selected single pocket from combined ball motion, table tilt, and wheel bias math."
 
     return GeminiSpinForecast(
       primaryPocketId = primaryId,
       primaryLabel = primaryLabel,
-      backupPocketIds = finalBackups,
-      backupLabels = finalBackups.map(::formatPocketLabel),
-      sectorCall = sectorCall,
-      outsideCall = outsideCall,
+      ballSpeedAssessment = speedNote,
+      bounceAndAngleAssessment = bounceNote,
       confidencePercent = confidence,
       reason = reason,
     )

@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,18 +34,19 @@ import com.example.ai.AiForecastState
 import com.example.engine.PocketColor
 import com.example.engine.PredictionSnapshot
 import com.example.engine.WheelGeometry
-import com.example.ui.screens.PocketBadge
 import com.example.ui.theme.BlackPocket
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.CrimsonPocket
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.GreenZeroPocket
+import com.example.watcher.PhysicsTelemetrySnapshot
 
 @Composable
 fun NextSpinCallCard(
   snapshot: PredictionSnapshot,
   aiState: AiForecastState,
+  physics: PhysicsTelemetrySnapshot,
   isWatcherRunning: Boolean,
   onAskAiForecast: () -> Unit,
   onAiScanScreen: () -> Unit,
@@ -62,21 +62,13 @@ fun NextSpinCallCard(
       ?: snapshot.recommendedCenter.pocketId
   val primaryPocket = WheelGeometry.pocketById(wheelType, primaryPocketId)
 
-  val backupPockets =
-    if (readyForecast != null) {
-      readyForecast.backupPocketIds.map { WheelGeometry.pocketById(wheelType, it) }
-    } else {
-      snapshot.recommendedNeighbors.filter { it.pocketId != primaryPocketId }.take(4)
-    }
-
-  val sectorHeadline =
-    readyForecast?.sectorCall
-      ?: "${snapshot.recommendedCenter.displayLabel} ± 2 · ${snapshot.recommendedCallSector.callSector.title}"
-  val outsideHeadline =
-    readyForecast?.outsideCall
-      ?: if (snapshot.outsideBets.redProb >= snapshot.outsideBets.blackProb) "RED lean" else "BLACK lean"
   val confidencePct =
     readyForecast?.confidencePercent ?: snapshot.confidenceScore.toInt()
+  val speedSummary =
+    readyForecast?.ballSpeedAssessment ?: physics.estimatedBallSpeedLabel
+  val bounceAngleSummary =
+    readyForecast?.bounceAndAngleAssessment
+      ?: "Jump ${String.format("%.2f", physics.bounceImpulseIndex)} · Tilt ${String.format("%.1f°", physics.tableTiltDeg)}"
 
   Card(
     modifier = modifier.fillMaxWidth(),
@@ -88,7 +80,6 @@ fun NextSpinCallCard(
       modifier = Modifier.fillMaxWidth().padding(16.dp),
       verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      // Top label row
       Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -106,8 +97,8 @@ fun NextSpinCallCard(
           )
           Text(
             text =
-              if (readyForecast != null) "GEMINI AI · NEXT SPIN CALL"
-              else "NEXT SPIN CALL (MATH BASELINE)",
+              if (readyForecast != null) "GEMINI AI · 1-NUMBER CALL"
+              else "NEXT NUMBER (PHYSICS + MATH)",
             style = MaterialTheme.typography.labelLarge,
             color = ChampagneGold,
           )
@@ -126,11 +117,11 @@ fun NextSpinCallCard(
         }
       }
 
-      // Giant Primary Number + Backup Spread
+      // Single-Number Giant Hero Badge + Live Physics Summary
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
       ) {
         val heroBg =
           when (primaryPocket.color) {
@@ -142,12 +133,12 @@ fun NextSpinCallCard(
           color = heroBg,
           shape = CircleShape,
           border = BorderStroke(3.dp, ChampagneGold),
-          modifier = Modifier.size(68.dp),
+          modifier = Modifier.size(82.dp),
         ) {
           Box(contentAlignment = Alignment.Center) {
             Text(
               text = primaryPocket.displayLabel,
-              style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.ExtraBold),
+              style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.ExtraBold),
               color = Color.White,
             )
           }
@@ -157,25 +148,12 @@ fun NextSpinCallCard(
           modifier = Modifier.weight(1f),
           verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-          Text(
-            text = sectorHeadline,
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-          )
-          Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            backupPockets.forEach { pocket ->
-              PocketBadge(pocket = pocket, isCompact = true)
-            }
-          }
-          Text(
-            text = "Outside: $outsideHeadline · ${snapshot.totalSpins} spins logged",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
+          PhysicsMetricRow("Ball & Rotor", speedSummary)
+          PhysicsMetricRow("Bounce & Angle", bounceAngleSummary)
+          PhysicsMetricRow("Telemetry", "${snapshot.totalSpins} spins · ${snapshot.biasVerdict.title}")
         }
       }
 
-      // Gemini AI Rationale / Loading / Error state
       when (aiState) {
         is AiForecastState.Loading -> {
           Row(
@@ -188,7 +166,7 @@ fun NextSpinCallCard(
               color = ChampagneGold,
             )
             Text(
-              text = "Gemini AI is analyzing patterns & screen telemetry…",
+              text = "Gemini AI is inspecting ball speed, bounce, tilt & spin history…",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -212,9 +190,9 @@ fun NextSpinCallCard(
           Text(
             text =
               if (snapshot.totalSpins == 0) {
-                "Start Auto Watch over your roulette table or log spins to feed Gemini AI."
+                "Tap Start Auto Watch over your roulette table so AI reads ball speed, angle & numbers."
               } else {
-                "Tap Ask Gemini AI to combine wheel math with pattern reasoning."
+                "Tap Ask Gemini AI to combine speed, tilt, bounce & wheel math into 1 number."
               },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -222,7 +200,6 @@ fun NextSpinCallCard(
         }
       }
 
-      // Primary 1-tap action buttons
       Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -256,10 +233,31 @@ fun NextSpinCallCard(
       }
 
       Text(
-        text = "Probability forecast from observed spins & bias math — random/RNG spins cannot be guaranteed.",
+        text = "Probability & physics estimate — random/RNG spins cannot be guaranteed.",
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
     }
+  }
+}
+
+@Composable
+private fun PhysicsMetricRow(label: String, value: String) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelSmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(Modifier.width(8.dp))
+    Text(
+      text = value,
+      style = MaterialTheme.typography.labelMedium,
+      color = MaterialTheme.colorScheme.onSurface,
+    )
   }
 }

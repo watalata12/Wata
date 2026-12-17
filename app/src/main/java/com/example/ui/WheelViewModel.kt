@@ -17,6 +17,7 @@ import com.example.engine.RoulettePredictorEngine
 import com.example.engine.SpinDirection
 import com.example.engine.SpinObservation
 import com.example.engine.WheelType
+import com.example.watcher.PhysicsTelemetrySnapshot
 import com.example.watcher.ScanRegionPreset
 import com.example.watcher.ScreenWatcherBus
 import com.example.watcher.WatcherConfig
@@ -67,6 +68,7 @@ data class WheelUiState(
   val watcherState: WatcherRuntimeState = WatcherRuntimeState(),
   val watcherConfig: WatcherConfig = WatcherConfig(),
   val aiForecastState: AiForecastState = AiForecastState.Idle,
+  val physics: PhysicsTelemetrySnapshot = PhysicsTelemetrySnapshot(),
 )
 
 class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
@@ -103,8 +105,10 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
       ScreenWatcherBus.state,
       ScreenWatcherBus.config,
       ScreenWatcherBus.aiState,
-      ::Triple,
-    )
+      ScreenWatcherBus.physics,
+    ) { wState, wConfig, aiState, physics ->
+      WatcherBundle(wState, wConfig, aiState, physics)
+    }
 
   private val uiControlsBundle =
     combine(
@@ -113,8 +117,8 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
       inspectedPocketId,
       isInitialized,
       watcherBundle,
-    ) { tab, padOpen, inspectedId, initialized, (wState, wConfig, aiState) ->
-      UiControlsBundle(tab, padOpen, inspectedId, initialized, wState, wConfig, aiState)
+    ) { tab, padOpen, inspectedId, initialized, wb ->
+      UiControlsBundle(tab, padOpen, inspectedId, initialized, wb.state, wb.config, wb.aiState, wb.physics)
     }
 
   val uiState: StateFlow<WheelUiState> =
@@ -149,6 +153,7 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
         watcherState = controls.watcherState,
         watcherConfig = controls.watcherConfig,
         aiForecastState = controls.aiForecastState,
+        physics = controls.physics,
       )
     }.stateIn(
       scope = viewModelScope,
@@ -246,6 +251,7 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
             GeminiPredictorRepository.predictNextSpin(
               snapshot = current.prediction,
               recentSpins = current.spins,
+              physics = current.physics,
             )
           ScreenWatcherBus.publishAiState(AiForecastState.Ready(forecast))
         } catch (e: TimeoutCancellationException) {
@@ -391,6 +397,13 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
     val liveReader: LiveReaderState,
   )
 
+  private data class WatcherBundle(
+    val state: WatcherRuntimeState,
+    val config: WatcherConfig,
+    val aiState: AiForecastState,
+    val physics: PhysicsTelemetrySnapshot,
+  )
+
   private data class UiControlsBundle(
     val tab: AppTab,
     val isNumberPadOpen: Boolean,
@@ -399,6 +412,7 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
     val watcherState: WatcherRuntimeState,
     val watcherConfig: WatcherConfig,
     val aiForecastState: AiForecastState,
+    val physics: PhysicsTelemetrySnapshot,
   )
 
   class Factory(private val repository: WheelRepository) : ViewModelProvider.Factory {
