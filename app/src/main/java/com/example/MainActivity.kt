@@ -55,6 +55,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.ai.configureAppCheck
 import com.example.data.WheelDatabase
 import com.example.data.WheelRepository
 import com.example.ui.AppTab
@@ -74,6 +75,7 @@ import com.example.watcher.WatcherDetectionMode
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    configureAppCheck(this, intent)
     enableEdgeToEdge()
 
     val database = WheelDatabase.getInstance(applicationContext)
@@ -197,6 +199,10 @@ class MainActivity : ComponentActivity() {
             viewModel.setFloatingHudEnabled(enabled)
           },
           onRequestOverlayPermission = requestOverlayPermission,
+          onAskAiForecast = viewModel::requestAiForecast,
+          onAiScanScreen = {
+            context.startService(ScreenWatcherService.buildAiScanIntent(context))
+          },
         )
       }
     }
@@ -229,6 +235,8 @@ fun WheelPulseApp(
   onSelectDetectionMode: (WatcherDetectionMode) -> Unit,
   onToggleFloatingHud: (Boolean) -> Unit,
   onRequestOverlayPermission: () -> Unit,
+  onAskAiForecast: () -> Unit,
+  onAiScanScreen: () -> Unit,
 ) {
   BackHandler(
     enabled =
@@ -330,6 +338,8 @@ fun WheelPulseApp(
               onStartAutoWatcher = onStartAutoWatcher,
               onToggleWatcherPause = onToggleWatcherPause,
               onStopAutoWatcher = onStopAutoWatcher,
+              onAskAiForecast = onAskAiForecast,
+              onAiScanScreen = onAiScanScreen,
               modifier = contentModifier,
             )
           AppTab.LIVE_READER ->

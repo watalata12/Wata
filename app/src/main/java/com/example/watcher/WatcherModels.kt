@@ -1,6 +1,7 @@
 package com.example.watcher
 
 import android.graphics.RectF
+import com.example.ai.AiForecastState
 import com.example.engine.PredictionSnapshot
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -68,6 +69,9 @@ object ScreenWatcherBus {
   private val _latestPrediction = MutableStateFlow<PredictionSnapshot?>(null)
   val latestPrediction: StateFlow<PredictionSnapshot?> = _latestPrediction.asStateFlow()
 
+  private val _aiState = MutableStateFlow<AiForecastState>(AiForecastState.Idle)
+  val aiState: StateFlow<AiForecastState> = _aiState.asStateFlow()
+
   @Volatile
   var hudExclusionRect: RectF? = null
 
@@ -81,5 +85,9 @@ object ScreenWatcherBus {
 
   fun publishPrediction(snapshot: PredictionSnapshot?) {
     _latestPrediction.value = snapshot
+  }
+
+  fun publishAiState(state: AiForecastState) {
+    _aiState.value = state
   }
 }

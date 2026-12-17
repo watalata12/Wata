@@ -64,6 +64,7 @@ import com.example.engine.WheelGeometry
 import com.example.engine.WheelType
 import com.example.ui.WheelUiState
 import com.example.ui.components.DashboardAutoWatchBanner
+import com.example.ui.components.NextSpinCallCard
 import com.example.ui.components.RouletteWheelCanvas
 import com.example.ui.theme.BlackPocket
 import com.example.ui.theme.ChampagneGold
@@ -86,6 +87,8 @@ fun DashboardScreen(
   onStartAutoWatcher: () -> Unit,
   onToggleWatcherPause: () -> Unit,
   onStopAutoWatcher: () -> Unit,
+  onAskAiForecast: () -> Unit,
+  onAiScanScreen: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val snapshot = uiState.prediction
@@ -173,7 +176,19 @@ fun DashboardScreen(
         }
       }
 
-      // 1b. Automated Screen Watcher Banner
+      // 1b. Hero Next Spin Call Card (Gemini AI + Ensemble)
+      item {
+        NextSpinCallCard(
+          snapshot = snapshot,
+          aiState = uiState.aiForecastState,
+          isWatcherRunning = uiState.watcherState.isRunning,
+          onAskAiForecast = onAskAiForecast,
+          onAiScanScreen = onAiScanScreen,
+          onStartWatcher = onStartAutoWatcher,
+        )
+      }
+
+      // 1c. Automated Screen Watcher Controls
       item {
         DashboardAutoWatchBanner(
           watcherState = uiState.watcherState,

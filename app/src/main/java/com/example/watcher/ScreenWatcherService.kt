@@ -10,6 +10,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -22,26 +25,32 @@ import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.ai.AiForecastState
+import com.example.ai.GeminiPredictorRepository
 import com.example.data.WheelDatabase
 import com.example.data.WheelRepository
 import com.example.engine.PredictionSnapshot
 import com.example.engine.RoulettePredictorEngine
 import com.example.engine.SpinDirection
+import com.example.engine.SpinObservation
 import com.example.engine.WheelGeometry
 import com.example.engine.WheelType
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -56,11 +65,14 @@ import kotlin.coroutines.resumeWithException
 class ScreenWatcherService : Service() {
 
   companion object {
+    private const val TAG = "ScreenWatcherService"
+
     const val ACTION_START = "com.example.watcher.ACTION_START"
     const val ACTION_STOP = "com.example.watcher.ACTION_STOP"
     const val ACTION_TOGGLE_PAUSE = "com.example.watcher.ACTION_TOGGLE_PAUSE"
     const val ACTION_UNDO_LAST = "com.example.watcher.ACTION_UNDO_LAST"
     const val ACTION_REFRESH_HUD = "com.example.watcher.ACTION_REFRESH_HUD"
+    const val ACTION_AI_SCAN_SCREEN = "com.example.watcher.ACTION_AI_SCAN_SCREEN"
 
     const val EXTRA_RESULT_CODE = "extra_result_code"
     const val EXTRA_RESULT_DATA = "extra_result_data"
@@ -83,6 +95,9 @@ class ScreenWatcherService : Service() {
 
     fun buildUndoIntent(context: Context): Intent =
       Intent(context, ScreenWatcherService::class.java).apply { action = ACTION_UNDO_LAST }
+
+    fun buildAiScanIntent(context: Context): Intent =
+      Intent(context, ScreenWatcherService::class.java).apply { action = ACTION_AI_SCAN_SCREEN }
   }
 
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -102,6 +117,8 @@ class ScreenWatcherService : Service() {
   private var scanJob: Job? = null
   private var predictionSyncJob: Job? = null
   private var configSyncJob: Job? = null
+  private var aiSyncJob: Job? = null
+  private var aiRefreshJob: Job? = null
 
   private var screenWidthPx: Int = 1080
   private var screenHeightPx: Int = 1920
@@ -124,6 +141,7 @@ class ScreenWatcherService : Service() {
     hudManager =
       FloatingHudManager(
         context = applicationContext,
+        onAiScanScreen = { triggerAiScreenScan() },
         onTogglePause = { togglePause() },
         onUndoLast = { undoLastSpin() },
         onStopWatcher = { stopWatcherCleanly() },
@@ -150,6 +168,10 @@ class ScreenWatcherService : Service() {
         syncHudVisibility()
         return START_STICKY
       }
+      ACTION_AI_SCAN_SCREEN -> {
+        triggerAiScreenScan()
+        return START_STICKY
+      }
       ACTION_START -> {
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
         @Suppress("DEPRECATION")
@@ -165,8 +187,12 @@ class ScreenWatcherService : Service() {
           return START_NOT_STICKY
         }
 
-        // Must enter foreground with MEDIA_PROJECTION type BEFORE calling getMediaProjection()
-        val initialNotif = buildNotification(ScreenWatcherBus.state.value, ScreenWatcherBus.latestPrediction.value)
+        val initialNotif =
+          buildNotification(
+            ScreenWatcherBus.state.value,
+            ScreenWatcherBus.latestPrediction.value,
+            ScreenWatcherBus.aiState.value,
+          )
         ServiceCompat.startForeground(
           this,
           NOTIFICATION_ID,
@@ -224,13 +250,14 @@ class ScreenWatcherService : Service() {
         isRunning = true,
         isPaused = false,
         hasOverlayPermission = Settings.canDrawOverlays(this),
-        statusMessage = "Watching screen for numbers",
+        statusMessage = "Watching screen & ready for AI Scan",
         errorMessage = null,
       )
     }
 
     syncHudVisibility()
     startPredictionSyncLoop()
+    startAiSyncLoop()
     startConfigSyncLoop()
     startCaptureScanLoop()
   }
@@ -273,8 +300,28 @@ class ScreenWatcherService : Service() {
               )
             ScreenWatcherBus.publishPrediction(snapshot)
             withContext(Dispatchers.Main) {
-              updateUiSurfaces(ScreenWatcherBus.state.value, snapshot)
+              updateUiSurfaces(
+                ScreenWatcherBus.state.value,
+                snapshot,
+                ScreenWatcherBus.aiState.value,
+              )
             }
+          }
+        }
+      }
+  }
+
+  private fun startAiSyncLoop() {
+    aiSyncJob?.cancel()
+    aiSyncJob =
+      serviceScope.launch {
+        ScreenWatcherBus.aiState.collectLatest { aiState ->
+          withContext(Dispatchers.Main) {
+            updateUiSurfaces(
+              ScreenWatcherBus.state.value,
+              ScreenWatcherBus.latestPrediction.value,
+              aiState,
+            )
           }
         }
       }
@@ -356,9 +403,7 @@ class ScreenWatcherService : Service() {
                   pocketId = newPocketId,
                   direction = SpinDirection.CW,
                 )
-                val label =
-                  if (newPocketId == WheelGeometry.DOUBLE_ZERO_ID) "00"
-                  else newPocketId.toString()
+                val label = GeminiPredictorRepository.formatPocketLabel(newPocketId)
                 val caughtSpin =
                   AutoCaughtSpin(
                     pocketId = newPocketId,
@@ -369,9 +414,20 @@ class ScreenWatcherService : Service() {
                   it.copy(
                     autoCaughtCount = it.autoCaughtCount + 1,
                     lastCaughtSpin = caughtSpin,
-                    statusMessage = "Auto-logged $label · Predicting live",
+                    statusMessage = "Caught $label · Refreshing AI Next Call",
                   )
                 }
+
+                // Trigger Gemini AI next-spin forecast automatically when a new spin lands
+                val updatedSpins = repository.activeSpins.first()
+                val snapshot =
+                  RoulettePredictorEngine.analyze(
+                    wheelType = activeSession.wheelType,
+                    spins = updatedSpins,
+                    activeDirection = SpinDirection.CW,
+                    includeWalkForward = false,
+                  )
+                refreshAiForecastAsync(snapshot, updatedSpins)
               }
             } catch (_: Throwable) {
               // Skip transient frame OCR errors cleanly
@@ -385,11 +441,162 @@ class ScreenWatcherService : Service() {
       }
   }
 
+  private fun refreshAiForecastAsync(
+    snapshot: PredictionSnapshot,
+    spins: List<SpinObservation>,
+  ) {
+    if (aiRefreshJob?.isActive == true) return
+    aiRefreshJob =
+      serviceScope.launch {
+        ScreenWatcherBus.publishAiState(AiForecastState.Loading)
+        try {
+          val forecast = GeminiPredictorRepository.predictNextSpin(snapshot, spins)
+          ScreenWatcherBus.publishAiState(AiForecastState.Ready(forecast))
+        } catch (e: TimeoutCancellationException) {
+          Log.e(TAG, "AI forecast timed out", e)
+          ScreenWatcherBus.publishAiState(
+            AiForecastState.Error("Gemini AI timed out. Tap AI Scan to retry.")
+          )
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          Log.e(TAG, "AI forecast failed", e)
+          ScreenWatcherBus.publishAiState(
+            AiForecastState.Error(e.localizedMessage ?: "AI forecast unavailable.")
+          )
+        }
+      }
+  }
+
+  private fun triggerAiScreenScan() {
+    if (aiRefreshJob?.isActive == true) return
+    aiRefreshJob =
+      serviceScope.launch {
+        val fullBitmap = captureFullScreenMaskedBitmap()
+        if (fullBitmap == null) {
+          ScreenWatcherBus.publishAiState(
+            AiForecastState.Error("No screen frame ready yet. Switch to your table & retry.")
+          )
+          return@launch
+        }
+
+        ScreenWatcherBus.publishAiState(AiForecastState.Loading)
+        try {
+          val activeSession = repository.activeSession.first()
+          val wheelType = activeSession?.wheelType ?: WheelType.EUROPEAN
+          val existingSpins = repository.activeSpins.first()
+
+          val scanResult =
+            GeminiPredictorRepository.analyzeScreenAndPredict(
+              bitmap = fullBitmap,
+              wheelType = wheelType,
+              existingSpins = existingSpins,
+            )
+
+          var addedCount = 0
+          if (activeSession != null) {
+            if (scanResult.visibleHistoryPocketIds.isNotEmpty()) {
+              addedCount =
+                repository.importVisibleHistory(
+                  sessionId = activeSession.id,
+                  newestFirstPocketIds = scanResult.visibleHistoryPocketIds,
+                  existingOldestFirst = existingSpins,
+                )
+            } else if (scanResult.latestResultPocketId != null) {
+              val lastLogged = existingSpins.lastOrNull()?.pocketId
+              if (lastLogged != scanResult.latestResultPocketId) {
+                repository.logSpin(
+                  sessionId = activeSession.id,
+                  pocketId = scanResult.latestResultPocketId,
+                  direction = SpinDirection.CW,
+                )
+                addedCount = 1
+              }
+            }
+          }
+
+          val latestId =
+            scanResult.latestResultPocketId ?: scanResult.visibleHistoryPocketIds.firstOrNull()
+          ScreenWatcherBus.updateState { st ->
+            st.copy(
+              autoCaughtCount = st.autoCaughtCount + addedCount,
+              lastCaughtSpin =
+                latestId?.let { id ->
+                  AutoCaughtSpin(
+                    pocketId = id,
+                    displayLabel = GeminiPredictorRepository.formatPocketLabel(id),
+                    timestampMs = System.currentTimeMillis(),
+                  )
+                } ?: st.lastCaughtSpin,
+              statusMessage =
+                if (addedCount > 0) "AI Vision read $addedCount new spin(s)"
+                else "AI Vision refreshed Next Call",
+            )
+          }
+          ScreenWatcherBus.publishAiState(AiForecastState.Ready(scanResult.forecast))
+        } catch (e: TimeoutCancellationException) {
+          Log.e(TAG, "Gemini Vision scan timed out", e)
+          ScreenWatcherBus.publishAiState(
+            AiForecastState.Error("Gemini Vision timed out. Tap AI Scan to retry.")
+          )
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          Log.e(TAG, "Gemini Vision scan failed", e)
+          ScreenWatcherBus.publishAiState(
+            AiForecastState.Error(e.localizedMessage ?: "AI screen scan failed.")
+          )
+        } finally {
+          fullBitmap.recycle()
+        }
+      }
+  }
+
   private data class CroppedFrame(
     val bitmap: Bitmap,
     val offsetX: Int,
     val offsetY: Int,
   )
+
+  private fun captureFullScreenMaskedBitmap(): Bitmap? {
+    val reader = imageReader ?: return null
+    val image = reader.acquireLatestImage() ?: return null
+    var rawBitmap: Bitmap? = null
+    return try {
+      val planes = image.planes
+      if (planes.isEmpty()) return null
+      val buffer = planes[0].buffer
+      val pixelStride = planes[0].pixelStride
+      val rowStride = planes[0].rowStride
+      val rowPadding = rowStride - pixelStride * image.width
+      val bitmapWidth = image.width + rowPadding / pixelStride
+
+      rawBitmap = Bitmap.createBitmap(bitmapWidth, image.height, Bitmap.Config.ARGB_8888)
+      rawBitmap.copyPixelsFromBuffer(buffer)
+
+      val clean = Bitmap.createBitmap(rawBitmap, 0, 0, image.width, image.height)
+      val excl = ScreenWatcherBus.hudExclusionRect
+      if (excl != null) {
+        val scaleX = image.width.toFloat() / screenWidthPx.toFloat()
+        val scaleY = image.height.toFloat() / screenHeightPx.toFloat()
+        val canvas = Canvas(clean)
+        val maskPaint = Paint().apply { color = Color.BLACK }
+        canvas.drawRect(
+          excl.left * scaleX,
+          excl.top * scaleY,
+          excl.right * scaleX,
+          excl.bottom * scaleY,
+          maskPaint,
+        )
+      }
+      clean
+    } catch (_: Throwable) {
+      null
+    } finally {
+      rawBitmap?.recycle()
+      image.close()
+    }
+  }
 
   private fun captureCroppedRegionBitmap(preset: ScanRegionPreset): CroppedFrame? {
     val reader = imageReader ?: return null
@@ -445,7 +652,11 @@ class ScreenWatcherService : Service() {
         statusMessage = if (nextPaused) "Screen watcher paused" else "Watching screen for numbers",
       )
     }
-    updateUiSurfaces(ScreenWatcherBus.state.value, ScreenWatcherBus.latestPrediction.value)
+    updateUiSurfaces(
+      ScreenWatcherBus.state.value,
+      ScreenWatcherBus.latestPrediction.value,
+      ScreenWatcherBus.aiState.value,
+    )
   }
 
   private fun undoLastSpin() {
@@ -468,21 +679,30 @@ class ScreenWatcherService : Service() {
         Settings.canDrawOverlays(this)
     if (shouldShow) {
       hudManager?.show()
-      hudManager?.update(ScreenWatcherBus.state.value, ScreenWatcherBus.latestPrediction.value)
+      hudManager?.update(
+        ScreenWatcherBus.state.value,
+        ScreenWatcherBus.latestPrediction.value,
+        ScreenWatcherBus.aiState.value,
+      )
     } else {
       hudManager?.hide()
     }
   }
 
-  private fun updateUiSurfaces(state: WatcherRuntimeState, snapshot: PredictionSnapshot?) {
-    hudManager?.update(state, snapshot)
+  private fun updateUiSurfaces(
+    state: WatcherRuntimeState,
+    snapshot: PredictionSnapshot?,
+    aiState: AiForecastState,
+  ) {
+    hudManager?.update(state, snapshot, aiState)
     val nm = getSystemService(NotificationManager::class.java)
-    nm.notify(NOTIFICATION_ID, buildNotification(state, snapshot))
+    nm.notify(NOTIFICATION_ID, buildNotification(state, snapshot, aiState))
   }
 
   private fun buildNotification(
     state: WatcherRuntimeState,
     snapshot: PredictionSnapshot?,
+    aiState: AiForecastState,
   ): Notification {
     val openIntent =
       PendingIntent.getActivity(
@@ -491,6 +711,14 @@ class ScreenWatcherService : Service() {
         Intent(this, MainActivity::class.java).apply {
           flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
         },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val aiScanIntent =
+      PendingIntent.getService(
+        this,
+        3,
+        buildAiScanIntent(this),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
 
@@ -512,18 +740,25 @@ class ScreenWatcherService : Service() {
 
     val title =
       when {
+        aiState is AiForecastState.Ready ->
+          "NEXT CALL: ${aiState.forecast.primaryLabel} · ${aiState.forecast.sectorCall}"
         state.isPaused -> "WheelPulse Paused · ${state.autoCaughtCount} caught"
         state.lastCaughtSpin != null ->
-          "Watching · Last Hit ${state.lastCaughtSpin.displayLabel} (${state.autoCaughtCount} caught)"
-        else -> "WheelPulse Watching Screen"
+          "Watching · Last ${state.lastCaughtSpin.displayLabel} (${state.autoCaughtCount} caught)"
+        else -> "WheelPulse AI Watching Screen"
       }
 
     val body =
-      if (snapshot != null && snapshot.totalSpins > 0) {
-        val top3 = snapshot.topPockets.take(3).joinToString(", ") { it.pocket.displayLabel }
-        "Sector ${snapshot.recommendedCenter.displayLabel} ± 2 (${String.format("%.1f%%", snapshot.neighborClusterProbability * 100)}) · Top: $top3 · Conf ${String.format("%.0f%%", snapshot.confidenceScore)}"
-      } else {
-        "Open your roulette table to automatically capture spins & predict."
+      when {
+        aiState is AiForecastState.Ready -> {
+          val backups = aiState.forecast.backupLabels.joinToString(", ")
+          "Backup: $backups · ${aiState.forecast.outsideCall} (${aiState.forecast.confidencePercent}%)"
+        }
+        snapshot != null && snapshot.totalSpins > 0 -> {
+          val top3 = snapshot.topPockets.take(3).joinToString(", ") { it.pocket.displayLabel }
+          "Sector ${snapshot.recommendedCenter.displayLabel} ± 2 · Top: $top3"
+        }
+        else -> "Tap AI Scan in notification or HUD over your roulette table."
       }
 
     return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -534,6 +769,7 @@ class ScreenWatcherService : Service() {
       .setOngoing(true)
       .setOnlyAlertOnce(true)
       .setContentIntent(openIntent)
+      .addAction(0, "AI Scan", aiScanIntent)
       .addAction(
         0,
         if (state.isPaused) getString(R.string.resume_auto_watch) else getString(R.string.pause_auto_watch),
@@ -562,6 +798,8 @@ class ScreenWatcherService : Service() {
   private fun stopWatcherCleanly() {
     scanJob?.cancel()
     predictionSyncJob?.cancel()
+    aiSyncJob?.cancel()
+    aiRefreshJob?.cancel()
     configSyncJob?.cancel()
     hudManager?.hide()
     releaseProjectionResources()
@@ -591,6 +829,8 @@ class ScreenWatcherService : Service() {
   override fun onDestroy() {
     scanJob?.cancel()
     predictionSyncJob?.cancel()
+    aiSyncJob?.cancel()
+    aiRefreshJob?.cancel()
     configSyncJob?.cancel()
     hudManager?.hide()
     releaseProjectionResources()

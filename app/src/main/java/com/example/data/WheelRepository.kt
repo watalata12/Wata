@@ -95,6 +95,53 @@ class WheelRepository(private val dao: WheelDao) {
     dao.clearSpinsForSession(sessionId)
   }
 
+  suspend fun importVisibleHistory(
+    sessionId: Long,
+    newestFirstPocketIds: List<Int>,
+    existingOldestFirst: List<SpinObservation>,
+  ): Int {
+    val toAppend =
+      computeNewSpinsToAppend(
+        newestFirstPocketIds = newestFirstPocketIds,
+        existingOldestFirst = existingOldestFirst.map { it.pocketId },
+      )
+    if (toAppend.isEmpty()) return 0
+    val now = System.currentTimeMillis()
+    val base = now - toAppend.size * 1000L
+    val entities =
+      toAppend.mapIndexed { idx, pocketId ->
+        SpinRecordEntity(
+          sessionId = sessionId,
+          pocketId = pocketId,
+          direction = SpinDirection.CW.name,
+          timestampMs = base + idx * 1000L,
+        )
+      }
+    dao.insertSpins(entities)
+    return toAppend.size
+  }
+
+  companion object {
+    fun computeNewSpinsToAppend(
+      newestFirstPocketIds: List<Int>,
+      existingOldestFirst: List<Int>,
+    ): List<Int> {
+      if (newestFirstPocketIds.isEmpty()) return emptyList()
+      val candidateOldestFirst = newestFirstPocketIds.reversed()
+      if (existingOldestFirst.isEmpty()) return candidateOldestFirst
+
+      val maxOverlap = minOf(existingOldestFirst.size, candidateOldestFirst.size)
+      for (k in maxOverlap downTo 1) {
+        val existingTail = existingOldestFirst.takeLast(k)
+        val candidateHead = candidateOldestFirst.take(k)
+        if (existingTail == candidateHead) {
+          return candidateOldestFirst.drop(k)
+        }
+      }
+      return candidateOldestFirst
+    }
+  }
+
   suspend fun createCalibrationTestSession(
     wheelType: WheelType,
     mode: CalibrationMode,

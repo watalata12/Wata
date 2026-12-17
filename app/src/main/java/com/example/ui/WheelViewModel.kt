@@ -1,8 +1,11 @@
 package com.example.ui
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.ai.AiForecastState
+import com.example.ai.GeminiPredictorRepository
 import com.example.data.WheelRepository
 import com.example.data.WheelSessionSummary
 import com.example.engine.CalibrationMode
@@ -19,8 +22,10 @@ import com.example.watcher.ScreenWatcherBus
 import com.example.watcher.WatcherConfig
 import com.example.watcher.WatcherDetectionMode
 import com.example.watcher.WatcherRuntimeState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -61,6 +66,7 @@ data class WheelUiState(
   val isLoading: Boolean = true,
   val watcherState: WatcherRuntimeState = WatcherRuntimeState(),
   val watcherConfig: WatcherConfig = WatcherConfig(),
+  val aiForecastState: AiForecastState = AiForecastState.Idle,
 )
 
 class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
@@ -93,7 +99,12 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
     }
 
   private val watcherBundle =
-    combine(ScreenWatcherBus.state, ScreenWatcherBus.config, ::Pair)
+    combine(
+      ScreenWatcherBus.state,
+      ScreenWatcherBus.config,
+      ScreenWatcherBus.aiState,
+      ::Triple,
+    )
 
   private val uiControlsBundle =
     combine(
@@ -102,8 +113,8 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
       inspectedPocketId,
       isInitialized,
       watcherBundle,
-    ) { tab, padOpen, inspectedId, initialized, (wState, wConfig) ->
-      UiControlsBundle(tab, padOpen, inspectedId, initialized, wState, wConfig)
+    ) { tab, padOpen, inspectedId, initialized, (wState, wConfig, aiState) ->
+      UiControlsBundle(tab, padOpen, inspectedId, initialized, wState, wConfig, aiState)
     }
 
   val uiState: StateFlow<WheelUiState> =
@@ -137,6 +148,7 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
         isLoading = !controls.isInitialized,
         watcherState = controls.watcherState,
         watcherConfig = controls.watcherConfig,
+        aiForecastState = controls.aiForecastState,
       )
     }.stateIn(
       scope = viewModelScope,
@@ -217,6 +229,39 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
       repository.createCalibrationTestSession(wheelType, mode, spinCount = 90)
       selectedTab.value = AppTab.DASHBOARD
     }
+  }
+
+  // --- Gemini AI Next-Spin Forecast ---
+
+  private var aiJob: Job? = null
+
+  fun requestAiForecast() {
+    if (aiJob?.isActive == true) return
+    val current = uiState.value
+    aiJob =
+      viewModelScope.launch {
+        ScreenWatcherBus.publishAiState(AiForecastState.Loading)
+        try {
+          val forecast =
+            GeminiPredictorRepository.predictNextSpin(
+              snapshot = current.prediction,
+              recentSpins = current.spins,
+            )
+          ScreenWatcherBus.publishAiState(AiForecastState.Ready(forecast))
+        } catch (e: TimeoutCancellationException) {
+          Log.e("WheelViewModel", "Gemini AI forecast timed out", e)
+          ScreenWatcherBus.publishAiState(
+            AiForecastState.Error("Gemini AI timed out. Please try again.")
+          )
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          Log.e("WheelViewModel", "Gemini AI forecast failed", e)
+          ScreenWatcherBus.publishAiState(
+            AiForecastState.Error(e.localizedMessage ?: "Gemini AI failed.")
+          )
+        }
+      }
   }
 
   // --- Automated Screen Watcher Config ---
@@ -353,6 +398,7 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
     val isInitialized: Boolean,
     val watcherState: WatcherRuntimeState,
     val watcherConfig: WatcherConfig,
+    val aiForecastState: AiForecastState,
   )
 
   class Factory(private val repository: WheelRepository) : ViewModelProvider.Factory {

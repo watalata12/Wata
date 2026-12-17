@@ -1,6 +1,9 @@
 package com.example
 
+import com.example.ai.GeminiPredictorRepository
+import com.example.data.WheelRepository
 import com.example.engine.WheelGeometry
+import com.example.engine.WheelType
 import com.example.watcher.NumberOcrParser
 import com.example.watcher.OcrTextElement
 import com.example.watcher.ParsedPocketToken
@@ -100,5 +103,38 @@ class SpinStreamDetectorTest {
     // Back-to-back repeat 24 shifts in on the left -> [24, 24, 17, 32]
     assertNull(detector.onFrame(strip(24, 24, 17, 32), WatcherDetectionMode.HISTORY_STRIP))
     assertEquals(24, detector.onFrame(strip(24, 24, 17, 32), WatcherDetectionMode.HISTORY_STRIP))
+  }
+
+  @Test
+  fun `visible history import deduplicates overlapping tails`() {
+    // Existing oldest->newest: [5, 17, 32]
+    // Visible board newest->oldest: [0, 24, 32, 17, 5] -> oldest->newest: [5, 17, 32, 24, 0]
+    val toAppend =
+      WheelRepository.computeNewSpinsToAppend(
+        newestFirstPocketIds = listOf(0, 24, 32, 17, 5),
+        existingOldestFirst = listOf(5, 17, 32),
+      )
+    assertEquals(listOf(24, 0), toAppend)
+
+    // Partial overlap [32, 17] tail -> [24, 32, 17]
+    val partial =
+      WheelRepository.computeNewSpinsToAppend(
+        newestFirstPocketIds = listOf(24, 32, 17),
+        existingOldestFirst = listOf(5, 17, 32),
+      )
+    assertEquals(listOf(24), partial)
+  }
+
+  @Test
+  fun `pocket label parser handles zero, double zero, and invalid strings`() {
+    assertEquals(0, GeminiPredictorRepository.parsePocketLabel("0", WheelType.EUROPEAN))
+    assertEquals(0, GeminiPredictorRepository.parsePocketLabel("00", WheelType.EUROPEAN))
+    assertEquals(
+      WheelGeometry.DOUBLE_ZERO_ID,
+      GeminiPredictorRepository.parsePocketLabel("00", WheelType.AMERICAN),
+    )
+    assertEquals(36, GeminiPredictorRepository.parsePocketLabel(" 36 ", WheelType.EUROPEAN))
+    assertNull(GeminiPredictorRepository.parsePocketLabel("37", WheelType.EUROPEAN))
+    assertNull(GeminiPredictorRepository.parsePocketLabel("abc", WheelType.EUROPEAN))
   }
 }

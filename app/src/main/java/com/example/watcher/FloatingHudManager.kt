@@ -18,18 +18,22 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.MainActivity
+import com.example.ai.AiForecastState
 import com.example.engine.PocketColor
 import com.example.engine.PocketInfo
 import com.example.engine.PredictionSnapshot
+import com.example.engine.WheelGeometry
+import com.example.engine.WheelType
 import kotlin.math.abs
 
 /**
- * Renders an always-on-top, non-focusable floating telemetry HUD over other apps
- * showing live caught numbers, the 5-pocket recommended sector, Top-3 pockets,
- * and quick Undo / Pause / Stop actions.
+ * Always-on-top, non-focusable floating prediction HUD over other apps.
+ * Highlights the #1 NEXT SPIN CALL, 5-pocket bet zone, Gemini AI rationale,
+ * and 1-tap AI Screen Scan / Undo / Pause / Stop buttons.
  */
 class FloatingHudManager(
   private val context: Context,
+  private val onAiScanScreen: () -> Unit,
   private val onTogglePause: () -> Unit,
   private val onUndoLast: () -> Unit,
   private val onStopWatcher: () -> Unit,
@@ -42,14 +46,18 @@ class FloatingHudManager(
   private lateinit var statusView: TextView
   private lateinit var lastCaughtView: TextView
   private lateinit var expandedContainer: LinearLayout
-  private lateinit var sectorTitleView: TextView
+  private lateinit var nextCallRow: LinearLayout
+  private lateinit var nextCallLabelView: TextView
+  private lateinit var nextCallBadgeHolder: LinearLayout
   private lateinit var sectorBadgesRow: LinearLayout
-  private lateinit var topPocketsView: TextView
+  private lateinit var aiReasonView: TextView
   private lateinit var metricsView: TextView
+  private lateinit var aiScanBtn: TextView
   private lateinit var pauseBtn: TextView
   private lateinit var collapseBtn: TextView
 
   private var latestSnapshot: PredictionSnapshot? = null
+  private var latestAiState: AiForecastState = AiForecastState.Idle
   private var latestState: WatcherRuntimeState = WatcherRuntimeState()
 
   fun show() {
@@ -70,8 +78,8 @@ class FloatingHudManager(
         PixelFormat.TRANSLUCENT,
       ).apply {
         gravity = Gravity.TOP or Gravity.START
-        x = dp(16)
-        y = dp(96)
+        x = dp(12)
+        y = dp(84)
       }
 
     val container = buildHudView(params)
@@ -92,11 +100,16 @@ class FloatingHudManager(
     runCatching { windowManager.removeView(view) }
   }
 
-  fun update(state: WatcherRuntimeState, snapshot: PredictionSnapshot?) {
+  fun update(
+    state: WatcherRuntimeState,
+    snapshot: PredictionSnapshot?,
+    aiState: AiForecastState = latestAiState,
+  ) {
     latestState = state
     if (snapshot != null) {
       latestSnapshot = snapshot
     }
+    latestAiState = aiState
     if (rootView != null) {
       render()
     }
@@ -110,14 +123,13 @@ class FloatingHudManager(
         setPadding(dp(12), dp(10), dp(12), dp(10))
         background =
           GradientDrawable().apply {
-            setColor(Color.parseColor("#EC0B1211"))
+            setColor(Color.parseColor("#F00B1211"))
             cornerRadius = dp(16).toFloat()
             setStroke(dp(1), Color.parseColor("#FF22C55E"))
           }
         elevation = dp(8).toFloat()
       }
 
-    // Header row (drag handle + status + collapse)
     val headerRow =
       LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -129,7 +141,7 @@ class FloatingHudManager(
         setTextColor(Color.parseColor("#FF22C55E"))
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
         setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-        text = "● WATCHING"
+        text = "● LIVE"
       }
 
     lastCaughtView =
@@ -138,7 +150,7 @@ class FloatingHudManager(
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
         setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
         setPadding(dp(8), 0, dp(8), 0)
-        text = "Waiting"
+        text = "Scanning…"
       }
 
     collapseBtn =
@@ -162,7 +174,6 @@ class FloatingHudManager(
     headerRow.addView(SpacerView(dp(4)))
     headerRow.addView(collapseBtn)
 
-    // Drag gesture on header
     var startX = 0
     var startY = 0
     var touchX = 0f
@@ -204,53 +215,87 @@ class FloatingHudManager(
         setPadding(0, dp(8), 0, 0)
       }
 
-    sectorTitleView =
-      TextView(context).apply {
-        setTextColor(Color.parseColor("#FF9CB2AD"))
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-        setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-        text = "5-POCKET CALL"
+    // Hero NEXT CALL row
+    nextCallRow =
+      LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(8), dp(6), dp(8), dp(6))
+        background =
+          GradientDrawable().apply {
+            setColor(Color.parseColor("#FF12211E"))
+            cornerRadius = dp(12).toFloat()
+            setStroke(dp(1), Color.parseColor("#FFEAB308"))
+          }
       }
-    expandedContainer.addView(sectorTitleView)
+
+    nextCallBadgeHolder =
+      LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER
+      }
+
+    val nextCallTextCol =
+      LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(10), 0, 0, 0)
+      }
+
+    nextCallLabelView =
+      TextView(context).apply {
+        setTextColor(Color.parseColor("#FFEAB308"))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+        text = "NEXT CALL"
+      }
 
     sectorBadgesRow =
       LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
-        setPadding(0, dp(4), 0, dp(6))
+        setPadding(0, dp(4), 0, 0)
       }
-    expandedContainer.addView(sectorBadgesRow)
 
-    topPocketsView =
+    nextCallTextCol.addView(nextCallLabelView)
+    nextCallTextCol.addView(sectorBadgesRow)
+
+    nextCallRow.addView(nextCallBadgeHolder)
+    nextCallRow.addView(nextCallTextCol)
+    expandedContainer.addView(nextCallRow)
+
+    aiReasonView =
       TextView(context).apply {
         setTextColor(Color.parseColor("#FFE6F1EE"))
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        maxLines = 2
+        setPadding(0, dp(6), 0, dp(2))
       }
-    expandedContainer.addView(topPocketsView)
+    expandedContainer.addView(aiReasonView)
 
     metricsView =
       TextView(context).apply {
         setTextColor(Color.parseColor("#FF9CB2AD"))
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-        setPadding(0, dp(3), 0, dp(8))
+        setPadding(0, 0, 0, dp(8))
       }
     expandedContainer.addView(metricsView)
 
-    // Action buttons row
     val actionsRow =
       LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
       }
 
+    aiScanBtn = makeActionPill("AI Scan", "#FF14532D", "#FF4ADE80") { onAiScanScreen() }
     val undoBtn = makeActionPill("Undo", "#FF1E2D2A", "#FFE6F1EE") { onUndoLast() }
     pauseBtn = makeActionPill("Pause", "#FF1E2D2A", "#FFEAB308") { onTogglePause() }
     val stopBtn = makeActionPill("Stop", "#FF3B1219", "#FFF87171") { onStopWatcher() }
 
+    actionsRow.addView(aiScanBtn)
+    actionsRow.addView(SpacerView(dp(5)))
     actionsRow.addView(undoBtn)
-    actionsRow.addView(SpacerView(dp(6)))
+    actionsRow.addView(SpacerView(dp(5)))
     actionsRow.addView(pauseBtn)
-    actionsRow.addView(SpacerView(dp(6)))
+    actionsRow.addView(SpacerView(dp(5)))
     actionsRow.addView(stopBtn)
 
     expandedContainer.addView(actionsRow)
@@ -262,6 +307,7 @@ class FloatingHudManager(
   private fun render() {
     val state = latestState
     val snap = latestSnapshot
+    val ai = latestAiState
 
     if (state.isPaused) {
       statusView.text = "⏸ PAUSED"
@@ -273,44 +319,82 @@ class FloatingHudManager(
 
     val caught = state.lastCaughtSpin
     lastCaughtView.text =
-      if (caught != null) "Hit ${caught.displayLabel} (#${state.autoCaughtCount})"
-      else "Scanning…"
+      if (caught != null) "Last: ${caught.displayLabel} (#${state.autoCaughtCount})"
+      else "Tap AI Scan or wait"
 
     collapseBtn.text = if (isCollapsed) "+" else "–"
     expandedContainer.visibility = if (isCollapsed) View.GONE else View.VISIBLE
     pauseBtn.text = if (state.isPaused) "Resume" else "Pause"
+    aiScanBtn.text = if (ai is AiForecastState.Loading) "Reading…" else "AI Scan"
 
-    if (snap != null) {
-      val sectorPct = String.format("%.1f%%", snap.neighborClusterProbability * 100.0)
-      sectorTitleView.text = "SECTOR ${snap.recommendedCenter.displayLabel} ± 2 · $sectorPct"
+    val wheelType = snap?.wheelType ?: WheelType.EUROPEAN
 
-      sectorBadgesRow.removeAllViews()
-      snap.recommendedNeighbors.forEachIndexed { idx, pocket ->
-        if (idx > 0) sectorBadgesRow.addView(SpacerView(dp(4)))
-        sectorBadgesRow.addView(
-          createPocketBadge(pocket, isCenter = pocket.pocketId == snap.recommendedCenter.pocketId)
-        )
-      }
+    when (ai) {
+      is AiForecastState.Ready -> {
+        val f = ai.forecast
+        val primaryPocket = WheelGeometry.pocketById(wheelType, f.primaryPocketId)
+        nextCallBadgeHolder.removeAllViews()
+        nextCallBadgeHolder.addView(createPocketBadge(primaryPocket, isCenter = true, sizeDp = 38))
+        nextCallLabelView.text = "AI NEXT CALL · ${f.sectorCall} (${f.confidencePercent}%)"
 
-      val top3Text =
-        snap.topPockets.take(3).joinToString("  ") { item ->
-          "${item.pocket.displayLabel}(${String.format("%.1f%%", item.ensembleProb * 100.0)})"
+        sectorBadgesRow.removeAllViews()
+        f.backupPocketIds.take(4).forEachIndexed { idx, pid ->
+          if (idx > 0) sectorBadgesRow.addView(SpacerView(dp(4)))
+          val p = WheelGeometry.pocketById(wheelType, pid)
+          sectorBadgesRow.addView(createPocketBadge(p, isCenter = false, sizeDp = 24))
         }
-      topPocketsView.text = "TOP: $top3Text"
-
-      metricsView.text =
-        "Spins: ${snap.totalSpins} · Conf: ${String.format("%.0f%%", snap.confidenceScore)} · ${snap.biasVerdict.title}"
-    } else {
-      sectorTitleView.text = "COLLECTING TELEMETRY"
-      sectorBadgesRow.removeAllViews()
-      topPocketsView.text = "Waiting for spin data"
-      metricsView.text = "Open your wheel table to capture numbers"
+        aiReasonView.text = f.reason
+        metricsView.text = "${f.outsideCall} · Spins: ${snap?.totalSpins ?: 0}"
+      }
+      is AiForecastState.Loading -> {
+        renderMathFallback(snap, wheelType, reasonOverride = "Gemini AI analyzing screen & spin pattern…")
+      }
+      is AiForecastState.Error -> {
+        renderMathFallback(snap, wheelType, reasonOverride = "AI: ${ai.message}")
+      }
+      is AiForecastState.Idle -> {
+        renderMathFallback(snap, wheelType, reasonOverride = null)
+      }
     }
 
     rootView?.post { updateHudExclusionRect() }
   }
 
-  private fun createPocketBadge(pocket: PocketInfo, isCenter: Boolean): TextView {
+  private fun renderMathFallback(
+    snap: PredictionSnapshot?,
+    wheelType: WheelType,
+    reasonOverride: String?,
+  ) {
+    if (snap != null) {
+      val center = snap.topPockets.firstOrNull()?.pocket ?: snap.recommendedCenter
+      nextCallBadgeHolder.removeAllViews()
+      nextCallBadgeHolder.addView(createPocketBadge(center, isCenter = true, sizeDp = 38))
+      val sectorPct = String.format("%.1f%%", snap.neighborClusterProbability * 100.0)
+      nextCallLabelView.text = "NEXT CALL · ${snap.recommendedCenter.displayLabel} ± 2 ($sectorPct)"
+
+      sectorBadgesRow.removeAllViews()
+      snap.recommendedNeighbors.filter { it.pocketId != center.pocketId }.take(4).forEachIndexed { idx, pocket ->
+        if (idx > 0) sectorBadgesRow.addView(SpacerView(dp(4)))
+        sectorBadgesRow.addView(createPocketBadge(pocket, isCenter = false, sizeDp = 24))
+      }
+
+      aiReasonView.text =
+        reasonOverride ?: "Tap 'AI Scan' over any table to read history & predict."
+      metricsView.text =
+        "Spins: ${snap.totalSpins} · Conf: ${String.format("%.0f%%", snap.confidenceScore)} · ${snap.biasVerdict.title}"
+    } else {
+      nextCallBadgeHolder.removeAllViews()
+      nextCallBadgeHolder.addView(
+        createPocketBadge(WheelGeometry.pocketById(wheelType, 0), isCenter = true, sizeDp = 38)
+      )
+      nextCallLabelView.text = "NEXT CALL · READY"
+      sectorBadgesRow.removeAllViews()
+      aiReasonView.text = reasonOverride ?: "Open your roulette table & tap AI Scan."
+      metricsView.text = "Auto OCR + Gemini Vision ready"
+    }
+  }
+
+  private fun createPocketBadge(pocket: PocketInfo, isCenter: Boolean, sizeDp: Int): TextView {
     val bgHex =
       when (pocket.color) {
         PocketColor.GREEN -> "#FF16A34A"
@@ -322,9 +406,9 @@ class FloatingHudManager(
       text = pocket.displayLabel
       gravity = Gravity.CENTER
       setTextColor(Color.WHITE)
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCenter) 15f else 11f)
       setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-      layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+      layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
       background =
         GradientDrawable().apply {
           shape = GradientDrawable.OVAL
@@ -348,7 +432,7 @@ class FloatingHudManager(
       setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
       minHeight = dp(36)
       minWidth = dp(40)
-      setPadding(dp(10), dp(6), dp(10), dp(6))
+      setPadding(dp(9), dp(6), dp(9), dp(6))
       background =
         GradientDrawable().apply {
           setColor(Color.parseColor(bgHex))
@@ -364,7 +448,6 @@ class FloatingHudManager(
     val w = view.width
     val h = view.height
     if (w > 0 && h > 0) {
-      // Pad exclusion slightly so borders never leak tokens
       ScreenWatcherBus.hudExclusionRect =
         RectF(
           (loc[0] - 12).toFloat(),
