@@ -28,10 +28,17 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -40,8 +47,11 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.engine.WheelGeometry
 import com.example.ui.WheelUiState
+import com.example.ui.components.AutoWatcherControlDeck
 import com.example.ui.theme.ChampagneGold
 import com.example.ui.theme.EmeraldPrimary
+import com.example.watcher.ScanRegionPreset
+import com.example.watcher.WatcherDetectionMode
 import kotlin.math.roundToInt
 
 @Composable
@@ -53,11 +63,20 @@ fun LiveReaderScreen(
   onResetLive: () -> Unit,
   onLogPredictedPocket: (Int) -> Unit,
   onOpenNumberPad: () -> Unit,
+  onStartAutoWatcher: () -> Unit,
+  onToggleWatcherPause: () -> Unit,
+  onStopAutoWatcher: () -> Unit,
+  onUndoLastSpin: () -> Unit,
+  onSelectScanRegion: (ScanRegionPreset) -> Unit,
+  onSelectDetectionMode: (WatcherDetectionMode) -> Unit,
+  onToggleFloatingHud: (Boolean) -> Unit,
+  onRequestOverlayPermission: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val live = uiState.liveReader
   val estimate = live.estimate
   val snapshot = uiState.prediction
+  var isAutoWatchMode by rememberSaveable { mutableStateOf(true) }
 
   Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     LazyColumn(
@@ -93,8 +112,45 @@ fun LiveReaderScreen(
         }
       }
 
-      // Live Kinematics Prediction Card
       item {
+        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+          SegmentedButton(
+            selected = isAutoWatchMode,
+            onClick = { isAutoWatchMode = true },
+            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+            modifier = Modifier.testTag("mode_tab_auto_watch"),
+          ) {
+            Text("Auto Screen Watch")
+          }
+          SegmentedButton(
+            selected = !isAutoWatchMode,
+            onClick = { isAutoWatchMode = false },
+            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+            modifier = Modifier.testTag("mode_tab_rotor_tap"),
+          ) {
+            Text("Rotor / Ball Tap")
+          }
+        }
+      }
+
+      if (isAutoWatchMode) {
+        item {
+          AutoWatcherControlDeck(
+            watcherState = uiState.watcherState,
+            watcherConfig = uiState.watcherConfig,
+            onStartWatcher = onStartAutoWatcher,
+            onTogglePause = onToggleWatcherPause,
+            onStopWatcher = onStopAutoWatcher,
+            onUndoLast = onUndoLastSpin,
+            onSelectRegion = onSelectScanRegion,
+            onSelectMode = onSelectDetectionMode,
+            onToggleFloatingHud = onToggleFloatingHud,
+            onRequestOverlayPermission = onRequestOverlayPermission,
+          )
+        }
+      } else {
+        // Live Kinematics Prediction Card
+        item {
         Card(
           colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
           border =
@@ -295,6 +351,7 @@ fun LiveReaderScreen(
             )
           }
         }
+      }
       }
 
       item { Spacer(Modifier.height(24.dp)) }

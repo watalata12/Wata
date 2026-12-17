@@ -63,6 +63,7 @@ import com.example.engine.SpinDirection
 import com.example.engine.WheelGeometry
 import com.example.engine.WheelType
 import com.example.ui.WheelUiState
+import com.example.ui.components.DashboardAutoWatchBanner
 import com.example.ui.components.RouletteWheelCanvas
 import com.example.ui.theme.BlackPocket
 import com.example.ui.theme.ChampagneGold
@@ -82,6 +83,9 @@ fun DashboardScreen(
   onInspectPocket: (Int?) -> Unit,
   onOpenLiveReader: () -> Unit,
   onRunCalibrationTest: (CalibrationMode) -> Unit,
+  onStartAutoWatcher: () -> Unit,
+  onToggleWatcherPause: () -> Unit,
+  onStopAutoWatcher: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val snapshot = uiState.prediction
@@ -167,6 +171,18 @@ fun DashboardScreen(
             )
           }
         }
+      }
+
+      // 1b. Automated Screen Watcher Banner
+      item {
+        DashboardAutoWatchBanner(
+          watcherState = uiState.watcherState,
+          watcherConfig = uiState.watcherConfig,
+          onStartWatcher = onStartAutoWatcher,
+          onTogglePause = onToggleWatcherPause,
+          onStopWatcher = onStopAutoWatcher,
+          onOpenWatcherSettings = onOpenLiveReader,
+        )
       }
 
       // 2. Recent Spins Ticker + Undo

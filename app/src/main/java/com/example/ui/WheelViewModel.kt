@@ -14,6 +14,11 @@ import com.example.engine.RoulettePredictorEngine
 import com.example.engine.SpinDirection
 import com.example.engine.SpinObservation
 import com.example.engine.WheelType
+import com.example.watcher.ScanRegionPreset
+import com.example.watcher.ScreenWatcherBus
+import com.example.watcher.WatcherConfig
+import com.example.watcher.WatcherDetectionMode
+import com.example.watcher.WatcherRuntimeState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -54,6 +59,8 @@ data class WheelUiState(
   val isNumberPadOpen: Boolean = false,
   val inspectedPocket: PocketPrediction? = null,
   val isLoading: Boolean = true,
+  val watcherState: WatcherRuntimeState = WatcherRuntimeState(),
+  val watcherConfig: WatcherConfig = WatcherConfig(),
 )
 
 class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
@@ -85,14 +92,22 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
       TelemetryBundle(sessions, active, spins, dir, live)
     }
 
-  val uiState: StateFlow<WheelUiState> =
+  private val watcherBundle =
+    combine(ScreenWatcherBus.state, ScreenWatcherBus.config, ::Pair)
+
+  private val uiControlsBundle =
     combine(
-      telemetryBundle,
       selectedTab,
       isNumberPadOpen,
       inspectedPocketId,
       isInitialized,
-    ) { bundle, tab, padOpen, inspectedId, initialized ->
+      watcherBundle,
+    ) { tab, padOpen, inspectedId, initialized, (wState, wConfig) ->
+      UiControlsBundle(tab, padOpen, inspectedId, initialized, wState, wConfig)
+    }
+
+  val uiState: StateFlow<WheelUiState> =
+    combine(telemetryBundle, uiControlsBundle) { bundle, controls ->
       val wheelType = bundle.activeSession?.wheelType ?: WheelType.EUROPEAN
       val snapshot =
         withContext(Dispatchers.Default) {
@@ -104,21 +119,24 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
             includeWalkForward = true,
           )
         }
+      ScreenWatcherBus.publishPrediction(snapshot)
       val inspected =
-        inspectedId?.let { id ->
+        controls.inspectedPocketId?.let { id ->
           snapshot.pocketPredictionsByIndex.firstOrNull { it.pocket.pocketId == id }
         }
       WheelUiState(
-        activeTab = tab,
+        activeTab = controls.tab,
         sessions = bundle.sessions,
         activeSession = bundle.activeSession,
         spins = bundle.spins,
         activeDirection = bundle.direction,
         prediction = snapshot,
         liveReader = bundle.liveReader,
-        isNumberPadOpen = padOpen,
+        isNumberPadOpen = controls.isNumberPadOpen,
         inspectedPocket = inspected,
-        isLoading = !initialized,
+        isLoading = !controls.isInitialized,
+        watcherState = controls.watcherState,
+        watcherConfig = controls.watcherConfig,
       )
     }.stateIn(
       scope = viewModelScope,
@@ -199,6 +217,24 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
       repository.createCalibrationTestSession(wheelType, mode, spinCount = 90)
       selectedTab.value = AppTab.DASHBOARD
     }
+  }
+
+  // --- Automated Screen Watcher Config ---
+
+  fun setScanRegionPreset(preset: ScanRegionPreset) {
+    ScreenWatcherBus.updateConfig { it.copy(regionPreset = preset) }
+  }
+
+  fun setWatcherDetectionMode(mode: WatcherDetectionMode) {
+    ScreenWatcherBus.updateConfig { it.copy(detectionMode = mode) }
+  }
+
+  fun setFloatingHudEnabled(enabled: Boolean) {
+    ScreenWatcherBus.updateConfig { it.copy(showFloatingHud = enabled) }
+  }
+
+  fun refreshOverlayPermission(hasPermission: Boolean) {
+    ScreenWatcherBus.updateState { it.copy(hasOverlayPermission = hasPermission) }
   }
 
   // --- Live Optical / Manual Tapper Kinematics ---
@@ -308,6 +344,15 @@ class WheelViewModel(private val repository: WheelRepository) : ViewModel() {
     val spins: List<SpinObservation>,
     val direction: SpinDirection,
     val liveReader: LiveReaderState,
+  )
+
+  private data class UiControlsBundle(
+    val tab: AppTab,
+    val isNumberPadOpen: Boolean,
+    val inspectedPocketId: Int?,
+    val isInitialized: Boolean,
+    val watcherState: WatcherRuntimeState,
+    val watcherConfig: WatcherConfig,
   )
 
   class Factory(private val repository: WheelRepository) : ViewModelProvider.Factory {

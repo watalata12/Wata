@@ -1,0 +1,601 @@
+package com.example.watcher
+
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.util.DisplayMetrics
+import android.view.WindowManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.data.WheelDatabase
+import com.example.data.WheelRepository
+import com.example.engine.PredictionSnapshot
+import com.example.engine.RoulettePredictorEngine
+import com.example.engine.SpinDirection
+import com.example.engine.WheelGeometry
+import com.example.engine.WheelType
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+class ScreenWatcherService : Service() {
+
+  companion object {
+    const val ACTION_START = "com.example.watcher.ACTION_START"
+    const val ACTION_STOP = "com.example.watcher.ACTION_STOP"
+    const val ACTION_TOGGLE_PAUSE = "com.example.watcher.ACTION_TOGGLE_PAUSE"
+    const val ACTION_UNDO_LAST = "com.example.watcher.ACTION_UNDO_LAST"
+    const val ACTION_REFRESH_HUD = "com.example.watcher.ACTION_REFRESH_HUD"
+
+    const val EXTRA_RESULT_CODE = "extra_result_code"
+    const val EXTRA_RESULT_DATA = "extra_result_data"
+
+    private const val CHANNEL_ID = "wheelpulse_auto_watcher"
+    private const val NOTIFICATION_ID = 4107
+
+    fun buildStartIntent(context: Context, resultCode: Int, data: Intent): Intent =
+      Intent(context, ScreenWatcherService::class.java).apply {
+        action = ACTION_START
+        putExtra(EXTRA_RESULT_CODE, resultCode)
+        putExtra(EXTRA_RESULT_DATA, data)
+      }
+
+    fun buildStopIntent(context: Context): Intent =
+      Intent(context, ScreenWatcherService::class.java).apply { action = ACTION_STOP }
+
+    fun buildTogglePauseIntent(context: Context): Intent =
+      Intent(context, ScreenWatcherService::class.java).apply { action = ACTION_TOGGLE_PAUSE }
+
+    fun buildUndoIntent(context: Context): Intent =
+      Intent(context, ScreenWatcherService::class.java).apply { action = ACTION_UNDO_LAST }
+  }
+
+  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+  private val mainHandler = Handler(Looper.getMainLooper())
+
+  private lateinit var repository: WheelRepository
+  private val detector = SpinStreamDetector()
+  private val textRecognizer by lazy {
+    TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+  }
+
+  private var mediaProjection: MediaProjection? = null
+  private var virtualDisplay: VirtualDisplay? = null
+  private var imageReader: ImageReader? = null
+  private var hudManager: FloatingHudManager? = null
+
+  private var scanJob: Job? = null
+  private var predictionSyncJob: Job? = null
+  private var configSyncJob: Job? = null
+
+  private var screenWidthPx: Int = 1080
+  private var screenHeightPx: Int = 1920
+  private var captureWidthPx: Int = 720
+  private var captureHeightPx: Int = 1280
+  private var captureDensityDpi: Int = 320
+
+  private val projectionCallback =
+    object : MediaProjection.Callback() {
+      override fun onStop() {
+        mainHandler.post { stopWatcherCleanly() }
+      }
+    }
+
+  override fun onCreate() {
+    super.onCreate()
+    createNotificationChannel()
+    val dao = WheelDatabase.getInstance(applicationContext).wheelDao()
+    repository = WheelRepository(dao)
+    hudManager =
+      FloatingHudManager(
+        context = applicationContext,
+        onTogglePause = { togglePause() },
+        onUndoLast = { undoLastSpin() },
+        onStopWatcher = { stopWatcherCleanly() },
+      )
+  }
+
+  override fun onBind(intent: Intent?): IBinder? = null
+
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    when (intent?.action) {
+      ACTION_STOP -> {
+        stopWatcherCleanly()
+        return START_NOT_STICKY
+      }
+      ACTION_TOGGLE_PAUSE -> {
+        togglePause()
+        return START_STICKY
+      }
+      ACTION_UNDO_LAST -> {
+        undoLastSpin()
+        return START_STICKY
+      }
+      ACTION_REFRESH_HUD -> {
+        syncHudVisibility()
+        return START_STICKY
+      }
+      ACTION_START -> {
+        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+        @Suppress("DEPRECATION")
+        val resultData =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+          } else {
+            intent.getParcelableExtra(EXTRA_RESULT_DATA)
+          }
+
+        if (resultCode != Activity.RESULT_OK || resultData == null) {
+          stopSelf()
+          return START_NOT_STICKY
+        }
+
+        // Must enter foreground with MEDIA_PROJECTION type BEFORE calling getMediaProjection()
+        val initialNotif = buildNotification(ScreenWatcherBus.state.value, ScreenWatcherBus.latestPrediction.value)
+        ServiceCompat.startForeground(
+          this,
+          NOTIFICATION_ID,
+          initialNotif,
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+          } else {
+            0
+          },
+        )
+
+        startProjectionSession(resultCode, resultData)
+        return START_STICKY
+      }
+      else -> return START_NOT_STICKY
+    }
+  }
+
+  private fun startProjectionSession(resultCode: Int, resultData: Intent) {
+    releaseProjectionResources()
+    detector.reset()
+
+    val projectionManager = getSystemService(MediaProjectionManager::class.java)
+    val projection =
+      runCatching { projectionManager.getMediaProjection(resultCode, resultData) }.getOrNull()
+    if (projection == null) {
+      ScreenWatcherBus.updateState {
+        it.copy(isRunning = false, errorMessage = "Screen capture permission was not granted.")
+      }
+      stopSelf()
+      return
+    }
+
+    mediaProjection = projection
+    projection.registerCallback(projectionCallback, mainHandler)
+
+    computeCaptureDimensions()
+    val reader = ImageReader.newInstance(captureWidthPx, captureHeightPx, PixelFormat.RGBA_8888, 2)
+    imageReader = reader
+
+    virtualDisplay =
+      projection.createVirtualDisplay(
+        "WheelPulseScreenWatcher",
+        captureWidthPx,
+        captureHeightPx,
+        captureDensityDpi,
+        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+        reader.surface,
+        null,
+        mainHandler,
+      )
+
+    ScreenWatcherBus.updateState {
+      it.copy(
+        isRunning = true,
+        isPaused = false,
+        hasOverlayPermission = Settings.canDrawOverlays(this),
+        statusMessage = "Watching screen for numbers",
+        errorMessage = null,
+      )
+    }
+
+    syncHudVisibility()
+    startPredictionSyncLoop()
+    startConfigSyncLoop()
+    startCaptureScanLoop()
+  }
+
+  private fun computeCaptureDimensions() {
+    val wm = getSystemService(WindowManager::class.java)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      val bounds = wm.maximumWindowMetrics.bounds
+      screenWidthPx = bounds.width().coerceAtLeast(360)
+      screenHeightPx = bounds.height().coerceAtLeast(640)
+      captureDensityDpi = resources.displayMetrics.densityDpi
+    } else {
+      val metrics = DisplayMetrics()
+      @Suppress("DEPRECATION")
+      wm.defaultDisplay.getRealMetrics(metrics)
+      screenWidthPx = metrics.widthPixels.coerceAtLeast(360)
+      screenHeightPx = metrics.heightPixels.coerceAtLeast(640)
+      captureDensityDpi = metrics.densityDpi
+    }
+
+    val maxDim = 720f
+    val scale = minOf(1f, maxDim / maxOf(screenWidthPx, screenHeightPx).toFloat())
+    captureWidthPx = (screenWidthPx * scale).toInt().coerceAtLeast(320)
+    captureHeightPx = (screenHeightPx * scale).toInt().coerceAtLeast(480)
+  }
+
+  private fun startPredictionSyncLoop() {
+    predictionSyncJob?.cancel()
+    predictionSyncJob =
+      serviceScope.launch {
+        repository.activeSession.collectLatest { session ->
+          if (session == null) return@collectLatest
+          repository.activeSpins.collectLatest { spins ->
+            val snapshot =
+              RoulettePredictorEngine.analyze(
+                wheelType = session.wheelType,
+                spins = spins,
+                activeDirection = spins.lastOrNull()?.direction ?: SpinDirection.CW,
+                includeWalkForward = false,
+              )
+            ScreenWatcherBus.publishPrediction(snapshot)
+            withContext(Dispatchers.Main) {
+              updateUiSurfaces(ScreenWatcherBus.state.value, snapshot)
+            }
+          }
+        }
+      }
+  }
+
+  private fun startConfigSyncLoop() {
+    configSyncJob?.cancel()
+    configSyncJob =
+      serviceScope.launch {
+        ScreenWatcherBus.config.collectLatest {
+          withContext(Dispatchers.Main) { syncHudVisibility() }
+        }
+      }
+  }
+
+  private fun startCaptureScanLoop() {
+    scanJob?.cancel()
+    scanJob =
+      serviceScope.launch {
+        repository.ensureActiveSession()
+        while (isActive) {
+          val cfg = ScreenWatcherBus.config.value
+          val state = ScreenWatcherBus.state.value
+
+          if (!state.isRunning || state.isPaused) {
+            delay(400L)
+            continue
+          }
+
+          val cropped = captureCroppedRegionBitmap(cfg.regionPreset)
+          if (cropped != null) {
+            try {
+              val recognized = recognizeText(cropped.bitmap)
+              val activeSession = repository.activeSession.first()
+              val allowDoubleZero = activeSession?.wheelType == WheelType.AMERICAN
+
+              val scaleX = screenWidthPx.toFloat() / captureWidthPx.toFloat()
+              val scaleY = screenHeightPx.toFloat() / captureHeightPx.toFloat()
+
+              val elements =
+                recognized.textBlocks.flatMap { block ->
+                  block.lines.flatMap { line ->
+                    line.elements.mapNotNull { el ->
+                      val box = el.boundingBox ?: return@mapNotNull null
+                      OcrTextElement(
+                        text = el.text,
+                        left = (box.left + cropped.offsetX) * scaleX,
+                        top = (box.top + cropped.offsetY) * scaleY,
+                        right = (box.right + cropped.offsetX) * scaleX,
+                        bottom = (box.bottom + cropped.offsetY) * scaleY,
+                      )
+                    }
+                  }
+                }
+
+              val excl = ScreenWatcherBus.hudExclusionRect
+              val tokens =
+                NumberOcrParser.parseElements(
+                  elements = elements,
+                  allowDoubleZero = allowDoubleZero,
+                  excludeLeft = excl?.left,
+                  excludeTop = excl?.top,
+                  excludeRight = excl?.right,
+                  excludeBottom = excl?.bottom,
+                )
+
+              val labelsPreview = tokens.take(6).map { it.displayLabel }
+              ScreenWatcherBus.updateState {
+                it.copy(
+                  recentRecognizedLabels = labelsPreview,
+                  hasOverlayPermission = Settings.canDrawOverlays(this@ScreenWatcherService),
+                )
+              }
+
+              val newPocketId = detector.onFrame(tokens, cfg.detectionMode)
+              if (newPocketId != null && activeSession != null) {
+                repository.logSpin(
+                  sessionId = activeSession.id,
+                  pocketId = newPocketId,
+                  direction = SpinDirection.CW,
+                )
+                val label =
+                  if (newPocketId == WheelGeometry.DOUBLE_ZERO_ID) "00"
+                  else newPocketId.toString()
+                val caughtSpin =
+                  AutoCaughtSpin(
+                    pocketId = newPocketId,
+                    displayLabel = label,
+                    timestampMs = System.currentTimeMillis(),
+                  )
+                ScreenWatcherBus.updateState {
+                  it.copy(
+                    autoCaughtCount = it.autoCaughtCount + 1,
+                    lastCaughtSpin = caughtSpin,
+                    statusMessage = "Auto-logged $label · Predicting live",
+                  )
+                }
+              }
+            } catch (_: Throwable) {
+              // Skip transient frame OCR errors cleanly
+            } finally {
+              cropped.bitmap.recycle()
+            }
+          }
+
+          delay(cfg.scanIntervalMs.coerceIn(450L, 2000L))
+        }
+      }
+  }
+
+  private data class CroppedFrame(
+    val bitmap: Bitmap,
+    val offsetX: Int,
+    val offsetY: Int,
+  )
+
+  private fun captureCroppedRegionBitmap(preset: ScanRegionPreset): CroppedFrame? {
+    val reader = imageReader ?: return null
+    val image = reader.acquireLatestImage() ?: return null
+    var fullBitmap: Bitmap? = null
+    return try {
+      val planes = image.planes
+      if (planes.isEmpty()) return null
+      val buffer = planes[0].buffer
+      val pixelStride = planes[0].pixelStride
+      val rowStride = planes[0].rowStride
+      val rowPadding = rowStride - pixelStride * image.width
+      val bitmapWidth = image.width + rowPadding / pixelStride
+
+      fullBitmap = Bitmap.createBitmap(bitmapWidth, image.height, Bitmap.Config.ARGB_8888)
+      fullBitmap.copyPixelsFromBuffer(buffer)
+
+      val left = (image.width * preset.leftFraction).toInt().coerceIn(0, image.width - 10)
+      val top = (image.height * preset.topFraction).toInt().coerceIn(0, image.height - 10)
+      val right = (image.width * preset.rightFraction).toInt().coerceIn(left + 10, image.width)
+      val bottom = (image.height * preset.bottomFraction).toInt().coerceIn(top + 10, image.height)
+
+      val cropW = (right - left).coerceAtLeast(16)
+      val cropH = (bottom - top).coerceAtLeast(16)
+      val cropped = Bitmap.createBitmap(fullBitmap, left, top, cropW, cropH)
+      CroppedFrame(bitmap = cropped, offsetX = left, offsetY = top)
+    } catch (_: Throwable) {
+      null
+    } finally {
+      fullBitmap?.recycle()
+      image.close()
+    }
+  }
+
+  private suspend fun recognizeText(bitmap: Bitmap): Text =
+    suspendCancellableCoroutine { cont ->
+      val inputImage = InputImage.fromBitmap(bitmap, 0)
+      textRecognizer
+        .process(inputImage)
+        .addOnSuccessListener { result ->
+          if (cont.isActive) cont.resume(result)
+        }
+        .addOnFailureListener { ex ->
+          if (cont.isActive) cont.resumeWithException(ex)
+        }
+    }
+
+  private fun togglePause() {
+    ScreenWatcherBus.updateState {
+      val nextPaused = !it.isPaused
+      it.copy(
+        isPaused = nextPaused,
+        statusMessage = if (nextPaused) "Screen watcher paused" else "Watching screen for numbers",
+      )
+    }
+    updateUiSurfaces(ScreenWatcherBus.state.value, ScreenWatcherBus.latestPrediction.value)
+  }
+
+  private fun undoLastSpin() {
+    serviceScope.launch {
+      val activeSession = repository.activeSession.first() ?: return@launch
+      repository.undoLastSpin(activeSession.id)
+      ScreenWatcherBus.updateState {
+        it.copy(
+          autoCaughtCount = (it.autoCaughtCount - 1).coerceAtLeast(0),
+          statusMessage = "Undid last spin",
+        )
+      }
+    }
+  }
+
+  private fun syncHudVisibility() {
+    val shouldShow =
+      ScreenWatcherBus.state.value.isRunning &&
+        ScreenWatcherBus.config.value.showFloatingHud &&
+        Settings.canDrawOverlays(this)
+    if (shouldShow) {
+      hudManager?.show()
+      hudManager?.update(ScreenWatcherBus.state.value, ScreenWatcherBus.latestPrediction.value)
+    } else {
+      hudManager?.hide()
+    }
+  }
+
+  private fun updateUiSurfaces(state: WatcherRuntimeState, snapshot: PredictionSnapshot?) {
+    hudManager?.update(state, snapshot)
+    val nm = getSystemService(NotificationManager::class.java)
+    nm.notify(NOTIFICATION_ID, buildNotification(state, snapshot))
+  }
+
+  private fun buildNotification(
+    state: WatcherRuntimeState,
+    snapshot: PredictionSnapshot?,
+  ): Notification {
+    val openIntent =
+      PendingIntent.getActivity(
+        this,
+        0,
+        Intent(this, MainActivity::class.java).apply {
+          flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+        },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val pauseIntent =
+      PendingIntent.getService(
+        this,
+        1,
+        buildTogglePauseIntent(this),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val stopIntent =
+      PendingIntent.getService(
+        this,
+        2,
+        buildStopIntent(this),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val title =
+      when {
+        state.isPaused -> "WheelPulse Paused · ${state.autoCaughtCount} caught"
+        state.lastCaughtSpin != null ->
+          "Watching · Last Hit ${state.lastCaughtSpin.displayLabel} (${state.autoCaughtCount} caught)"
+        else -> "WheelPulse Watching Screen"
+      }
+
+    val body =
+      if (snapshot != null && snapshot.totalSpins > 0) {
+        val top3 = snapshot.topPockets.take(3).joinToString(", ") { it.pocket.displayLabel }
+        "Sector ${snapshot.recommendedCenter.displayLabel} ± 2 (${String.format("%.1f%%", snapshot.neighborClusterProbability * 100)}) · Top: $top3 · Conf ${String.format("%.0f%%", snapshot.confidenceScore)}"
+      } else {
+        "Open your roulette table to automatically capture spins & predict."
+      }
+
+    return NotificationCompat.Builder(this, CHANNEL_ID)
+      .setSmallIcon(R.drawable.ic_launcher_foreground)
+      .setContentTitle(title)
+      .setContentText(body)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+      .setOngoing(true)
+      .setOnlyAlertOnce(true)
+      .setContentIntent(openIntent)
+      .addAction(
+        0,
+        if (state.isPaused) getString(R.string.resume_auto_watch) else getString(R.string.pause_auto_watch),
+        pauseIntent,
+      )
+      .addAction(0, getString(R.string.stop_auto_watch), stopIntent)
+      .build()
+  }
+
+  private fun createNotificationChannel() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val channel =
+        NotificationChannel(
+          CHANNEL_ID,
+          getString(R.string.watcher_notif_channel_name),
+          NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+          description = getString(R.string.watcher_notif_channel_desc)
+          setShowBadge(false)
+        }
+      val nm = getSystemService(NotificationManager::class.java)
+      nm.createNotificationChannel(channel)
+    }
+  }
+
+  private fun stopWatcherCleanly() {
+    scanJob?.cancel()
+    predictionSyncJob?.cancel()
+    configSyncJob?.cancel()
+    hudManager?.hide()
+    releaseProjectionResources()
+    ScreenWatcherBus.updateState {
+      it.copy(
+        isRunning = false,
+        isPaused = false,
+        statusMessage = "Auto watcher stopped",
+      )
+    }
+    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+    stopSelf()
+  }
+
+  private fun releaseProjectionResources() {
+    runCatching { virtualDisplay?.release() }
+    virtualDisplay = null
+    runCatching { imageReader?.close() }
+    imageReader = null
+    runCatching {
+      mediaProjection?.unregisterCallback(projectionCallback)
+      mediaProjection?.stop()
+    }
+    mediaProjection = null
+  }
+
+  override fun onDestroy() {
+    scanJob?.cancel()
+    predictionSyncJob?.cancel()
+    configSyncJob?.cancel()
+    hudManager?.hide()
+    releaseProjectionResources()
+    runCatching { textRecognizer.close() }
+    serviceScope.cancel()
+    super.onDestroy()
+  }
+}

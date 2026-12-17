@@ -22,4 +22,14 @@
     <string name="sessions_title">Wheel Sessions</string>
     <string name="active_session">Active wheel session</string>
     <string name="delete_session">Delete wheel session</string>
+    <string name="auto_watcher_title">Auto Screen Watcher</string>
+    <string name="auto_watcher_subtitle">Reads winning numbers over other apps &amp; predicts live</string>
+    <string name="start_auto_watch">Start Auto Watch</string>
+    <string name="stop_auto_watch">Stop Watcher</string>
+    <string name="pause_auto_watch">Pause</string>
+    <string name="resume_auto_watch">Resume</string>
+    <string name="floating_hud_title">Floating Prediction HUD</string>
+    <string name="grant_overlay_permission">Enable Floating HUD</string>
+    <string name="watcher_notif_channel_name">Auto Screen Watcher</string>
+    <string name="watcher_notif_channel_desc">Live background roulette screen reader and math predictions</string>
 </resources>
