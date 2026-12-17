@@ -254,10 +254,12 @@ class WheelViewModel(
   }
 
   fun logSpin(pocketId: Int) {
-    val sessionId = uiState.value.activeSession?.id ?: return
     val dir = activeDirection.value
     val live = liveReaderState.value.estimate
     viewModelScope.launch {
+      val sessionId = uiState.value.activeSession?.id
+        ?: repository.ensureActiveSession().getOrNull()
+        ?: return@launch
       repository.logSpin(
         sessionId = sessionId,
         pocketId = pocketId,
@@ -265,14 +267,16 @@ class WheelViewModel(
         wheelRpm = live?.wheelRpm,
         ballLapMs = live?.let { 60_000.0 / it.ballRpm },
       ).onFailure { err ->
-        cloudErrorMessage.value = err.localizedMessage ?: "Failed to save spin to cloud."
+        cloudErrorMessage.value = err.localizedMessage ?: "Failed to save spin."
       }
     }
   }
 
   fun undoLastSpin() {
-    val sessionId = uiState.value.activeSession?.id ?: return
     viewModelScope.launch {
+      val sessionId = uiState.value.activeSession?.id
+        ?: repository.ensureActiveSession().getOrNull()
+        ?: return@launch
       repository.undoLastSpin(sessionId).onFailure { err ->
         cloudErrorMessage.value = err.localizedMessage ?: "Failed to undo spin."
       }

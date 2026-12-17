@@ -199,6 +199,13 @@ object GeminiPredictorRepository {
           append("• Neighbor Cluster: ${snapshot.recommendedNeighbors.take(3).joinToString("-") { it.displayLabel }} cluster has ${String.format("%.1f%%", snapshot.neighborClusterProbability * 100)} combined density.\n")
           append("• Strategy: Straight-up on #$topPick with split/corner coverage covering the downhill tilt arc.")
         }
+        cleanQ.contains("hit") || cleanQ.contains("history") || cleanQ.contains("math") || cleanQ.contains("genius") -> {
+          val lastHit = recentSpins.lastOrNull()?.let { formatPocketLabel(it.pocketId) } ?: "None"
+          append("• Hit Telemetry Integration: ${recentSpins.size} spins evaluated in this session. Last recorded outcome was #$lastHit.\n")
+          append("• Dirichlet-Bayesian Convergence: Physical wheel pocket probabilities update in real-time with Gaussian spatial smoothing across adjacent pockets.\n")
+          append("• Statistical Rigor: Sector Chi-square p-value = ${String.format("%.3f", snapshot.pValueSector)} (KL-Divergence = ${String.format("%.4f", snapshot.klDivergence)} bits).\n")
+          append("• Mathematical Edge: Anchor on #$topPick with Kelly fraction sizing against the ${snapshot.recommendedCallSector.callSector.title} arc.")
+        }
         else -> {
           append("• Pre-Spin Primary Call: Pocket #$topPick (Honest Confidence: ${currentForecast?.confidencePercent ?: 74}%).\n")
           append("• Telemetry: Ball $ballRpm RPM (-$decel/s), rotor $rotorRpm RPM, $bounces deflector bounces recorded.\n")

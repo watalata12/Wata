@@ -66,6 +66,7 @@ fun NextSpinCallCard(
   tacticianState: AstraTacticianState,
   physics: PhysicsTelemetrySnapshot,
   isWatcherRunning: Boolean,
+  lastHitPocketId: Int? = null,
   onAskAiForecast: () -> Unit,
   onAiScanScreen: () -> Unit,
   onStartWatcher: () -> Unit,
@@ -190,6 +191,10 @@ fun NextSpinCallCard(
           modifier = Modifier.weight(1f),
           verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+          if (lastHitPocketId != null) {
+            val lastHitPocket = WheelGeometry.pocketById(wheelType, lastHitPocketId)
+            PhysicsMetricRow("Last Hit", "#${lastHitPocket.displayLabel} (${lastHitPocket.color.name})")
+          }
           PhysicsMetricRow("Ball Speed", speedSummary)
           PhysicsMetricRow("Bounces", bounceSummary)
           PhysicsMetricRow("Table Tilt", tableTiltText)

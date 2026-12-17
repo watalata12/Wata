@@ -12,7 +12,7 @@ interface WheelDao {
   @Query("SELECT * FROM wheel_sessions ORDER BY createdAtMs DESC")
   fun observeSessions(): Flow<List<WheelSessionEntity>>
 
-  @Query("SELECT * FROM wheel_sessions WHERE isActive = 1 LIMIT 1")
+  @Query("SELECT * FROM wheel_sessions ORDER BY isActive DESC, createdAtMs DESC LIMIT 1")
   fun observeActiveSession(): Flow<WheelSessionEntity?>
 
   @Query("SELECT * FROM wheel_sessions ORDER BY createdAtMs DESC")
