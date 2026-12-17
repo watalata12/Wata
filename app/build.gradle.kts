@@ -20,6 +20,17 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val hasGoogleServicesJson =
+      listOf(
+          file("google-services.json"),
+          file("src/debug/google-services.json"),
+          file("src/release/google-services.json"),
+        )
+        .any { it.exists() }
+    if (!hasGoogleServicesJson) {
+      resValue("string", "default_web_client_id", "")
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -62,6 +73,7 @@ android {
   buildFeatures {
     compose = true
     buildConfig = true
+    resValues = true
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {
