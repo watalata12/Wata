@@ -221,6 +221,13 @@ class SpinStreamDetectorTest {
     assertEquals(listOf(17, 32, 0, 5, 5), batchEu)
     val batchUs = NumberOcrParser.parseBatchInput("17, 00, 5", allowDoubleZero = true)
     assertEquals(listOf(17, WheelGeometry.DOUBLE_ZERO_ID, 5), batchUs)
+
+    // Wrapped punctuation around real winning numbers
+    assertEquals(17, NumberOcrParser.parseSingleToken("#17", allowDoubleZero = false))
+    assertEquals(0, NumberOcrParser.parseSingleToken("(0)", allowDoubleZero = false))
+    assertEquals(32, NumberOcrParser.parseSingleToken("•32•", allowDoubleZero = false))
+    assertNull(NumberOcrParser.parseSingleToken("$25", allowDoubleZero = false))
+    assertNull(NumberOcrParser.parseSingleToken("35x", allowDoubleZero = false))
   }
 
   @Test

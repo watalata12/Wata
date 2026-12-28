@@ -372,14 +372,22 @@ fun AutoWatcherControlDeck(
           ) {
             Column(modifier = Modifier.fillMaxWidth().padding(10.dp)) {
               Text(
-                text = "OCR FEED IN SCAN ZONE",
+                text = "OCR FEED (${watcherState.framesCaptured} frames · ${watcherState.lastOcrTokenCount} tokens)",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
               Spacer(Modifier.height(4.dp))
               val feed =
-                if (watcherState.recentRecognizedLabels.isEmpty()) "Waiting for external table numbers…"
-                else watcherState.recentRecognizedLabels.joinToString(" · ")
+                when {
+                  watcherState.recentRecognizedLabels.isNotEmpty() ->
+                    watcherState.recentRecognizedLabels.joinToString(" · ")
+                  watcherState.framesCaptured == 0 ->
+                    "No screen frames received yet — select 'Entire screen' when sharing"
+                  watcherState.lastOcrRawSnippet.isNotBlank() ->
+                    "Raw text seen: \"${watcherState.lastOcrRawSnippet}\""
+                  else ->
+                    "Scanning (${watcherState.framesCaptured} frames) — waiting for table numbers…"
+                }
               Text(
                 text = feed,
                 style = MaterialTheme.typography.titleSmall,

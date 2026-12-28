@@ -62,6 +62,9 @@ data class WatcherRuntimeState(
   val autoCaughtCount: Int = 0,
   val lastCaughtSpin: AutoCaughtSpin? = null,
   val recentRecognizedLabels: List<String> = emptyList(),
+  val framesCaptured: Int = 0,
+  val lastOcrTokenCount: Int = 0,
+  val lastOcrRawSnippet: String = "",
   val statusMessage: String = "Ready to watch screen",
   val errorMessage: String? = null,
 )

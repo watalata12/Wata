@@ -113,11 +113,13 @@ class ScreenWatcherService : Service() {
 
   private var screenWidthPx: Int = 1080
   private var screenHeightPx: Int = 1920
-  private var captureWidthPx: Int = 720
-  private var captureHeightPx: Int = 1280
+  private var captureWidthPx: Int = 1080
+  private var captureHeightPx: Int = 1920
   private var captureDensityDpi: Int = 320
   private var wasInForegroundOnLastTick = false
-  private var importedInitialStrip = false
+  private var lastSyncedStrip: List<Int> = emptyList()
+  private var lastCapturedCleanFrame: Bitmap? = null
+  private var capturedFrameCounter = 0
 
   private val projectionCallback =
     object : MediaProjection.Callback() {
@@ -208,7 +210,9 @@ class ScreenWatcherService : Service() {
     detector.reset()
     motionAnalyzer.reset()
     clearFrameBuffer()
-    importedInitialStrip = false
+    lastSyncedStrip = emptyList()
+    capturedFrameCounter = 0
+    clearLastCleanFrame()
 
     val projectionManager = getSystemService(MediaProjectionManager::class.java)
     val projection =
@@ -225,7 +229,7 @@ class ScreenWatcherService : Service() {
     projection.registerCallback(projectionCallback, mainHandler)
 
     computeCaptureDimensions()
-    val reader = ImageReader.newInstance(captureWidthPx, captureHeightPx, PixelFormat.RGBA_8888, 2)
+    val reader = ImageReader.newInstance(captureWidthPx, captureHeightPx, PixelFormat.RGBA_8888, 3)
     imageReader = reader
 
     virtualDisplay =
@@ -273,9 +277,11 @@ class ScreenWatcherService : Service() {
       captureDensityDpi = metrics.densityDpi
     }
 
-    // Higher 1080px max capture gives ML Kit dramatically sharper glyphs on small roulette badges
-    val maxDim = 1080f
-    val scale = minOf(1f, maxDim / maxOf(screenWidthPx, screenHeightPx).toFloat())
+    // Preserve crisp native width (up to 1080px on short side, 2400px on long side)
+    // so small white-on-colored roulette chips stay sharp for ML Kit OCR.
+    val shortSide = minOf(screenWidthPx, screenHeightPx).toFloat()
+    val longSide = maxOf(screenWidthPx, screenHeightPx).toFloat()
+    val scale = minOf(1f, 1080f / shortSide, 2400f / longSide)
     captureWidthPx = (screenWidthPx * scale).toInt().coerceAtLeast(480)
     captureHeightPx = (screenHeightPx * scale).toInt().coerceAtLeast(720)
   }
@@ -375,7 +381,8 @@ class ScreenWatcherService : Service() {
               motionAnalyzer.reset()
               detector.reset()
               clearFrameBuffer()
-              importedInitialStrip = false
+              clearLastCleanFrame()
+              lastSyncedStrip = emptyList()
               runCatching { imageReader?.acquireLatestImage()?.close() }
               val tilt = TableTiltEstimator.inferFromWheelDistribution(ScreenWatcherBus.latestPrediction.value)
               ScreenWatcherBus.publishPhysics(
@@ -395,21 +402,35 @@ class ScreenWatcherService : Service() {
             motionAnalyzer.reset()
             detector.reset()
             clearFrameBuffer()
-            importedInitialStrip = false
-            delay(500L)
+            clearLastCleanFrame()
+            lastSyncedStrip = emptyList()
+            delay(450L)
           }
 
-          val fullFrame = captureFullScreenMaskedBitmap()
-          if (fullFrame != null) {
+          val freshFrame = captureFullScreenMaskedBitmap()
+          val frameToAnalyze =
+            if (freshFrame != null) {
+              capturedFrameCounter++
+              updateLastCleanFrame(freshFrame)
+              pushFrameToRingBuffer(freshFrame)
+              freshFrame
+            } else {
+              // Static screen fallback: MediaProjection emits no new image when pixels don't move
+              getLastCleanFrameCopy()
+            }
+
+          if (frameToAnalyze != null) {
             try {
               val latestSnapshot = ScreenWatcherBus.latestPrediction.value
-              val physics = motionAnalyzer.analyzeFrame(fullFrame, latestSnapshot)
-              ScreenWatcherBus.publishPhysics(physics)
-              pushFrameToRingBuffer(fullFrame)
+              val physics =
+                if (freshFrame != null) motionAnalyzer.analyzeFrame(frameToAnalyze, latestSnapshot)
+                else ScreenWatcherBus.physics.value
+              if (freshFrame != null) {
+                ScreenWatcherBus.publishPhysics(physics)
+              }
 
-              // IMPORTANT: Run OCR every tick so we never miss a landed number or history strip shift,
-              // and NEVER overwrite the locked pre-spin prediction mid-spin!
-              runOcrDetectionOnFrame(fullFrame, cfg, physics)
+              // Run OCR on every tick so we catch landed numbers & history strips immediately
+              runOcrDetectionOnFrame(frameToAnalyze, cfg, physics)
 
               withContext(Dispatchers.Main) {
                 updateUiSurfaces(
@@ -423,10 +444,14 @@ class ScreenWatcherService : Service() {
               throw e
             } catch (e: Throwable) {
               Log.w(TAG, "Skipped transient capture frame", e)
+            } finally {
+              if (frameToAnalyze !== freshFrame && !frameToAnalyze.isRecycled) {
+                frameToAnalyze.recycle()
+              }
             }
           }
 
-          delay(cfg.scanIntervalMs.coerceIn(280L, 900L))
+          delay(cfg.scanIntervalMs.coerceIn(320L, 900L))
         }
       }
   }
@@ -458,33 +483,37 @@ class ScreenWatcherService : Service() {
       val scaleY = screenHeightPx.toFloat() / fullFrame.height.toFloat()
       val excl = ScreenWatcherBus.hudExclusionRect
 
-      // Convert exclusion rect into cropped-frame-relative scaled coords by running dual-pass OCR
-      val rawTokens =
-        GeminiPredictorRepository.recognizeTokensDualPass(
+      // Run 3-pass OCR (native + 1.5x upscaled contrast + inverted fallback)
+      val ocrResult =
+        GeminiPredictorRepository.recognizeTokensWithDebug(
           bitmap = cropped,
           wheelType = wheelType,
           excludeLeft = excl?.let { it.left - left * scaleX },
           excludeTop = excl?.let { it.top - top * scaleY },
           excludeRight = excl?.let { it.right - left * scaleX },
           excludeBottom = excl?.let { it.bottom - top * scaleY },
-          minTopY = (screenHeightPx * 0.038f) - top * scaleY,
+          minTopY = (screenHeightPx * 0.022f) - top * scaleY,
           scaleX = scaleX,
           scaleY = scaleY,
         )
+      val rawTokens = ocrResult.tokens
 
-      val labelsPreview = NumberOcrParser.extractHistoryStrip(rawTokens).take(10).map { it.displayLabel }
+      val labelsPreview = NumberOcrParser.extractHistoryStrip(rawTokens).take(12).map { it.displayLabel }
       ScreenWatcherBus.updateState {
         it.copy(
           recentRecognizedLabels = labelsPreview,
+          framesCaptured = capturedFrameCounter,
+          lastOcrTokenCount = rawTokens.size,
+          lastOcrRawSnippet = ocrResult.rawTextSnippet,
           hasOverlayPermission = Settings.canDrawOverlays(this@ScreenWatcherService),
         )
       }
 
-      // First time a history strip stabilizes on screen: bulk-import ALL visible previous hits!
+      // Continuously sync any newly visible stabilized history strip (handles partial first reads & repeats)
       val newPocketId = detector.onFrame(rawTokens, cfg.detectionMode)
       val stabilizedStrip = detector.stabilizedHistoryStrip()
-      if (!importedInitialStrip && stabilizedStrip != null && stabilizedStrip.size >= 2) {
-        importedInitialStrip = true
+      if (stabilizedStrip != null && stabilizedStrip.size >= 2 && stabilizedStrip != lastSyncedStrip) {
+        lastSyncedStrip = stabilizedStrip
         val existingSpins = repository.observeSpinsForSession(activeSession.id).first()
         val imported =
           repository
@@ -501,7 +530,7 @@ class ScreenWatcherService : Service() {
             st.copy(
               autoCaughtCount = st.autoCaughtCount + imported,
               lastCaughtSpin = AutoCaughtSpin(latestId, latestLabel, System.currentTimeMillis()),
-              statusMessage = "Imported $imported past hits · Pre-spin locked",
+              statusMessage = "Imported +$imported past hits · Pre-spin locked",
             )
           }
           lockPreSpinPredictionAfterUpdate(activeSession.id, wheelType, physics)
@@ -589,6 +618,29 @@ class ScreenWatcherService : Service() {
     }
   }
 
+  private fun updateLastCleanFrame(frame: Bitmap) {
+    synchronized(frameBufferLock) {
+      if (frame.isRecycled) return
+      val old = lastCapturedCleanFrame
+      lastCapturedCleanFrame = frame.copy(Bitmap.Config.ARGB_8888, false)
+      if (old != null && !old.isRecycled) old.recycle()
+    }
+  }
+
+  private fun getLastCleanFrameCopy(): Bitmap? =
+    synchronized(frameBufferLock) {
+      val cached = lastCapturedCleanFrame
+      if (cached != null && !cached.isRecycled) cached.copy(Bitmap.Config.ARGB_8888, false) else null
+    }
+
+  private fun clearLastCleanFrame() {
+    synchronized(frameBufferLock) {
+      val old = lastCapturedCleanFrame
+      lastCapturedCleanFrame = null
+      if (old != null && !old.isRecycled) old.recycle()
+    }
+  }
+
   private fun triggerAiScreenScan(isPreSpinTrigger: Boolean) {
     if (aiRefreshJob?.isActive == true) return
     aiRefreshJob =
@@ -602,11 +654,15 @@ class ScreenWatcherService : Service() {
 
         val frames = snapshotBufferedFrames().toMutableList()
         if (frames.isEmpty()) {
-          captureFullScreenMaskedBitmap()?.let { frames.add(it) }
+          captureFullScreenMaskedBitmap()?.let {
+            capturedFrameCounter++
+            updateLastCleanFrame(it)
+            frames.add(it)
+          } ?: getLastCleanFrameCopy()?.let { frames.add(it) }
         }
         if (frames.isEmpty()) {
           ScreenWatcherBus.publishAiState(
-            AiForecastState.Error("No screen frame captured yet. Switch to your table & retry.")
+            AiForecastState.Error("No screen frame yet — choose Entire Screen when starting Watch.")
           )
           return@launch
         }
@@ -909,6 +965,7 @@ class ScreenWatcherService : Service() {
     hudManager?.hide()
     releaseProjectionResources()
     clearFrameBuffer()
+    clearLastCleanFrame()
     ScreenWatcherBus.updateState {
       it.copy(
         isRunning = false,
@@ -941,6 +998,7 @@ class ScreenWatcherService : Service() {
     hudManager?.hide()
     releaseProjectionResources()
     clearFrameBuffer()
+    clearLastCleanFrame()
     serviceScope.cancel()
     super.onDestroy()
   }

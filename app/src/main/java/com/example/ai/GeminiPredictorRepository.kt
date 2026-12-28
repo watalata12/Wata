@@ -298,10 +298,23 @@ object GeminiPredictorRepository {
     )
   }
 
+  data class OcrScanResult(
+    val tokens: List<ParsedPocketToken>,
+    val rawTextSnippet: String,
+    val selfUiBlocked: Boolean = false,
+  )
+
+  private data class SingleOcrPassResult(
+    val tokens: List<ParsedPocketToken>,
+    val rawText: String,
+    val selfUiBlocked: Boolean,
+  )
+
   /**
-   * Runs dual-pass ML Kit OCR on a bitmap:
-   * 1) Standard resolution pass
-   * 2) High-contrast grayscale-stretched pass for tiny white-on-red/black roulette chips
+   * Runs dual/triple-pass ML Kit OCR on a bitmap:
+   * 1) Native full-resolution pass
+   * 2) 1.5× upscaled grayscale high-contrast pass for small white-on-red/black/green roulette chips
+   * 3) Inverted high-contrast pass if fewer than 2 strip badges were found (dark-on-light chips)
    */
   suspend fun recognizeTokensDualPass(
     bitmap: Bitmap,
@@ -313,22 +326,98 @@ object GeminiPredictorRepository {
     minTopY: Float = 0f,
     scaleX: Float = 1f,
     scaleY: Float = 1f,
-  ): List<ParsedPocketToken> {
+  ): List<ParsedPocketToken> =
+    recognizeTokensWithDebug(
+      bitmap = bitmap,
+      wheelType = wheelType,
+      excludeLeft = excludeLeft,
+      excludeTop = excludeTop,
+      excludeRight = excludeRight,
+      excludeBottom = excludeBottom,
+      minTopY = minTopY,
+      scaleX = scaleX,
+      scaleY = scaleY,
+    ).tokens
+
+  suspend fun recognizeTokensWithDebug(
+    bitmap: Bitmap,
+    wheelType: WheelType,
+    excludeLeft: Float? = null,
+    excludeTop: Float? = null,
+    excludeRight: Float? = null,
+    excludeBottom: Float? = null,
+    minTopY: Float = 0f,
+    scaleX: Float = 1f,
+    scaleY: Float = 1f,
+  ): OcrScanResult {
     val allowDoubleZero = wheelType == WheelType.AMERICAN
     val pass1 = runSingleOcrPass(
       bitmap, allowDoubleZero, excludeLeft, excludeTop, excludeRight, excludeBottom, minTopY, scaleX, scaleY
     )
-    if (pass1.size >= 6) return pass1
-
-    val enhanced = createHighContrastBitmap(bitmap)
-    return try {
-      val pass2 = runSingleOcrPass(
-        enhanced, allowDoubleZero, excludeLeft, excludeTop, excludeRight, excludeBottom, minTopY, scaleX, scaleY
-      )
-      NumberOcrParser.mergeTokenPasses(pass1, pass2)
-    } finally {
-      if (enhanced !== bitmap && !enhanced.isRecycled) enhanced.recycle()
+    if (pass1.selfUiBlocked) {
+      return OcrScanResult(emptyList(), "WheelPulse UI (skipped)", selfUiBlocked = true)
     }
+
+    var merged = pass1.tokens
+    var rawBest = pass1.rawText
+
+    // Upscale 1.5× (up to 1620px wide) + grayscale contrast stretch whenever strip has fewer than 5 badges
+    val strip1 = NumberOcrParser.extractHistoryStrip(merged)
+    if (strip1.size < 5) {
+      val upscaleFactor = if (bitmap.width < 1100) 1.5f else 1.0f
+      val enhanced = createHighContrastBitmap(bitmap, upscale = upscaleFactor, invert = false)
+      try {
+        val pass2 = runSingleOcrPass(
+          enhanced,
+          allowDoubleZero,
+          excludeLeft,
+          excludeTop,
+          excludeRight,
+          excludeBottom,
+          minTopY,
+          scaleX / upscaleFactor,
+          scaleY / upscaleFactor,
+        )
+        if (!pass2.selfUiBlocked) {
+          merged = NumberOcrParser.mergeTokenPasses(merged, pass2.tokens)
+          if (rawBest.isBlank()) rawBest = pass2.rawText
+        }
+      } finally {
+        if (enhanced !== bitmap && !enhanced.isRecycled) enhanced.recycle()
+      }
+    }
+
+    // Inverted pass catches dark digits on bright white/gold/yellow badges
+    if (merged.isEmpty()) {
+      val upscaleFactor = if (bitmap.width < 1100) 1.5f else 1.0f
+      val inverted = createHighContrastBitmap(bitmap, upscale = upscaleFactor, invert = true)
+      try {
+        val pass3 = runSingleOcrPass(
+          inverted,
+          allowDoubleZero,
+          excludeLeft,
+          excludeTop,
+          excludeRight,
+          excludeBottom,
+          minTopY,
+          scaleX / upscaleFactor,
+          scaleY / upscaleFactor,
+        )
+        if (!pass3.selfUiBlocked) {
+          merged = NumberOcrParser.mergeTokenPasses(merged, pass3.tokens)
+          if (rawBest.isBlank()) rawBest = pass3.rawText
+        }
+      } finally {
+        if (inverted !== bitmap && !inverted.isRecycled) inverted.recycle()
+      }
+    }
+
+    val snippet =
+      rawBest
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .take(56)
+    return OcrScanResult(tokens = merged, rawTextSnippet = snippet, selfUiBlocked = false)
   }
 
   private suspend fun runSingleOcrPass(
@@ -341,14 +430,17 @@ object GeminiPredictorRepository {
     minTopY: Float,
     scaleX: Float,
     scaleY: Float,
-  ): List<ParsedPocketToken> =
+  ): SingleOcrPassResult =
     suspendCancellableCoroutine { continuation ->
       val image = InputImage.fromBitmap(bitmap, 0)
       textRecognizer
         .process(image)
         .addOnSuccessListener { visionText ->
-          if (NumberOcrParser.looksLikeSelfUi(visionText.text)) {
-            if (continuation.isActive) continuation.resume(emptyList())
+          val fullText = visionText.text.orEmpty()
+          if (NumberOcrParser.looksLikeSelfUi(fullText)) {
+            if (continuation.isActive) {
+              continuation.resume(SingleOcrPassResult(emptyList(), fullText, selfUiBlocked = true))
+            }
             return@addOnSuccessListener
           }
           val elements = mutableListOf<OcrTextElement>()
@@ -378,21 +470,30 @@ object GeminiPredictorRepository {
               excludeBottom = excludeBottom,
               minTopY = minTopY,
             )
-          if (continuation.isActive) continuation.resume(parsed)
+          if (continuation.isActive) {
+            continuation.resume(SingleOcrPassResult(parsed, fullText, selfUiBlocked = false))
+          }
         }
         .addOnFailureListener {
-          if (continuation.isActive) continuation.resume(emptyList())
+          if (continuation.isActive) {
+            continuation.resume(SingleOcrPassResult(emptyList(), "", selfUiBlocked = false))
+          }
         }
     }
 
-  private fun createHighContrastBitmap(src: Bitmap): Bitmap {
-    // Grayscale + high-contrast stretch makes white digits on red/black/green circles crisp for ML Kit
-    val targetW = src.width.coerceAtMost(1440)
-    val targetH = src.height.coerceAtMost(2560)
+  private fun createHighContrastBitmap(
+    src: Bitmap,
+    upscale: Float = 1.5f,
+    invert: Boolean = false,
+  ): Bitmap {
+    // Upscaled grayscale + contrast stretch makes tiny white-on-red/black/green circles crisp for ML Kit
+    val targetW = (src.width * upscale).toInt().coerceIn(src.width, 1620)
+    val scaleApplied = targetW.toFloat() / src.width.toFloat().coerceAtLeast(1f)
+    val targetH = (src.height * scaleApplied).toInt().coerceIn(src.height, 3200)
     val out = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(out)
-    val contrast = 1.65f
-    val translate = (-0.5f * contrast + 0.5f) * 255f
+    val contrast = if (invert) -1.65f else 1.75f
+    val translate = if (invert) 255f * 1.32f else (-0.5f * contrast + 0.5f) * 255f
     val cm = ColorMatrix().apply {
       setSaturation(0f)
       val contrastMatrix = ColorMatrix(
@@ -405,7 +506,7 @@ object GeminiPredictorRepository {
       )
       postConcat(contrastMatrix)
     }
-    val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+    val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply {
       colorFilter = ColorMatrixColorFilter(cm)
     }
     canvas.drawBitmap(src, null, android.graphics.Rect(0, 0, targetW, targetH), paint)

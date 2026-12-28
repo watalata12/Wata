@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -175,8 +176,8 @@ class WheelViewModel(
       )
     }
 
-  val uiState: StateFlow<WheelUiState> =
-    combine(telemetryBundle, uiControlsBundle, watcherBundle) { bundle, controls, wb ->
+  private val analyzedPredictionFlow =
+    telemetryBundle.map { bundle ->
       val wheelType = bundle.activeSession?.wheelType ?: WheelType.EUROPEAN
       val snapshot =
         withContext(Dispatchers.Default) {
@@ -188,25 +189,15 @@ class WheelViewModel(
             includeWalkForward = true,
           )
         }
-      ScreenWatcherBus.publishPrediction(snapshot)
+      bundle to snapshot
+    }
+
+  val uiState: StateFlow<WheelUiState> =
+    combine(analyzedPredictionFlow, uiControlsBundle, watcherBundle) { (bundle, snapshot), controls, wb ->
       val curPhy = wb.physics
       val effectivePhysics =
         if (!curPhy.isSpinInMotion) {
           val tilt = TableTiltEstimator.inferFromWheelDistribution(snapshot)
-          val locked =
-            GeminiPredictorRepository.computePreSpinMathForecast(
-              snapshot = snapshot,
-              recentSpins = bundle.spins,
-              physics = curPhy.copy(
-                tableTiltDeg = tilt.tiltDeg,
-                tableTiltAzimuthDeg = tilt.azimuthDeg,
-                tableTiltSummary = tilt.summary,
-              ),
-              lockForNextSpin = true,
-            )
-          if (wb.aiState !is AiForecastState.Loading) {
-            ScreenWatcherBus.publishAiState(AiForecastState.Ready(locked))
-          }
           curPhy.copy(
             tableTiltDeg = tilt.tiltDeg,
             tableTiltAzimuthDeg = tilt.azimuthDeg,
@@ -214,6 +205,20 @@ class WheelViewModel(
           )
         } else {
           curPhy
+        }
+      val effectiveAiState =
+        when (wb.aiState) {
+          is AiForecastState.Loading, is AiForecastState.Error -> wb.aiState
+          else -> {
+            val locked =
+              GeminiPredictorRepository.computePreSpinMathForecast(
+                snapshot = snapshot,
+                recentSpins = bundle.spins,
+                physics = effectivePhysics,
+                lockForNextSpin = true,
+              )
+            AiForecastState.Ready(locked)
+          }
         }
       val inspected =
         controls.inspectedPocketId?.let { id ->
@@ -233,7 +238,7 @@ class WheelViewModel(
         cloudErrorMessage = controls.cloudError,
         watcherState = wb.state,
         watcherConfig = wb.config,
-        aiForecastState = wb.aiState,
+        aiForecastState = effectiveAiState,
         astraTacticianState = controls.astraTacticianState,
         physics = effectivePhysics,
       )

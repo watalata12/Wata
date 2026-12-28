@@ -80,7 +80,8 @@ class FloatingHudManager(
       ).apply {
         gravity = Gravity.TOP or Gravity.START
         x = dp(12)
-        y = dp(76)
+        val screenH = context.resources.displayMetrics.heightPixels
+        y = (screenH * 0.66f).toInt().coerceAtLeast(dp(120))
       }
 
     val container = buildHudView(params)
@@ -346,7 +347,9 @@ class FloatingHudManager(
       when {
         caught != null -> "Last ${caught.displayLabel} · $totalSpins hits"
         totalSpins > 0 -> "$totalSpins hits logged"
-        else -> "No hits read yet"
+        state.framesCaptured == 0 -> "Waiting frame…"
+        state.recentRecognizedLabels.isNotEmpty() -> "Seen ${state.recentRecognizedLabels.take(4).joinToString(",")}"
+        else -> "0 hits (f=${state.framesCaptured})"
       }
 
     collapseBtn.text = if (isCollapsed) "+" else "–"
@@ -375,15 +378,27 @@ class FloatingHudManager(
     nextCallBadgeHolder.removeAllViews()
     nextCallBadgeHolder.addView(createSingleNumberBadge(targetPocket))
 
+    val ocrDiagLine =
+      when {
+        state.recentRecognizedLabels.isNotEmpty() ->
+          "OCR: ${state.recentRecognizedLabels.take(8).joinToString(" · ")}"
+        state.framesCaptured == 0 ->
+          "No screen frames yet — pick Entire Screen when sharing."
+        state.lastOcrRawSnippet.isNotBlank() ->
+          "OCR saw: \"${state.lastOcrRawSnippet.take(36)}\""
+        else ->
+          "Scanning (${state.framesCaptured}f) — no numbers visible yet."
+      }
+
     when (ai) {
       is AiForecastState.Ready -> {
         val labelPrefix = if (phy.isSpinInMotion) "FROZEN MID-SPIN" else "PRE-SPIN LOCK"
         nextCallTitleView.text = String.format("%s: #%s (%.1f%% · %.2f×)", labelPrefix, targetPocket.displayLabel, probPct, lift)
-        aiReasonView.text = ai.forecast.reason
+        aiReasonView.text = if (totalSpins == 0) ocrDiagLine else ai.forecast.reason
       }
       is AiForecastState.Loading -> {
         nextCallTitleView.text = "READING BOARD HITS…"
-        aiReasonView.text = "Dual-pass OCR scanning past numbers & repeats…"
+        aiReasonView.text = "3-pass OCR scanning past numbers & repeats…"
       }
       is AiForecastState.Error -> {
         nextCallTitleView.text = "PRE-SPIN: #${targetPocket.displayLabel}"
@@ -391,7 +406,7 @@ class FloatingHudManager(
       }
       is AiForecastState.Idle -> {
         nextCallTitleView.text = "PRE-SPIN: #${targetPocket.displayLabel}"
-        aiReasonView.text = "Tap Read Hits to import all visible numbers before spinning."
+        aiReasonView.text = ocrDiagLine
       }
     }
 
@@ -455,10 +470,10 @@ class FloatingHudManager(
     if (w > 0 && h > 0) {
       ScreenWatcherBus.hudExclusionRect =
         RectF(
-          (loc[0] - 12).toFloat(),
-          (loc[1] - 12).toFloat(),
-          (loc[0] + w + 12).toFloat(),
-          (loc[1] + h + 12).toFloat(),
+          (loc[0] - 2).toFloat(),
+          (loc[1] - 2).toFloat(),
+          (loc[0] + w + 2).toFloat(),
+          (loc[1] + h + 2).toFloat(),
         )
     }
   }

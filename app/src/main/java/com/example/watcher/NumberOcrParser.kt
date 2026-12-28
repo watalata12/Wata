@@ -28,8 +28,8 @@ data class ParsedPocketToken(
 object NumberOcrParser {
 
   private val DISALLOWED_ATTACHED_CHARS =
-    setOf('$', '€', '£', '¥', '₹', '%', '#', '.', ':', '/', 'x', 'X', '×', '+', '-')
-  private val SEPARATORS = Regex("[\\s,|;\\[\\]()•·|]+")
+    setOf('$', '€', '£', '¥', '₹', '%', '.', ':', '/', 'x', 'X', '×', '+', '-')
+  private val SEPARATORS = Regex("[\\s,|;\\[\\]()•·|{}\"'<>]+")
   private val SELF_APP_MARKERS =
     listOf(
       "wheelpulse",
@@ -202,20 +202,20 @@ object NumberOcrParser {
   }
 
   fun parseSingleToken(rawToken: String, allowDoubleZero: Boolean): Int? {
-    val token = rawToken.trim().trimEnd(',', '.', '!', '?', '°')
-    if (token.isEmpty() || token.length > 2) return null
+    val trimmed = rawToken.trim().trimStart('#', '•', '·', '(', '[', '{', '"', '\'').trimEnd(',', '.', '!', '?', '°', '•', '·', ')', ']', '}', '"', '\'')
+    if (trimmed.isEmpty() || trimmed.length > 2) return null
 
-    if (token.any { it in DISALLOWED_ATTACHED_CHARS }) return null
-    if (!token.all { it.isDigit() }) return null
+    if (trimmed.any { it in DISALLOWED_ATTACHED_CHARS }) return null
+    if (!trimmed.all { it.isDigit() }) return null
 
-    if (token == "00") {
+    if (trimmed == "00") {
       return if (allowDoubleZero) WheelGeometry.DOUBLE_ZERO_ID else null
     }
 
     // Reject zero-padded tokens like "05"
-    if (token.length == 2 && token.startsWith('0')) return null
+    if (trimmed.length == 2 && trimmed.startsWith('0')) return null
 
-    val value = token.toIntOrNull() ?: return null
+    val value = trimmed.toIntOrNull() ?: return null
     return if (value in 0..36) value else null
   }
 }
