@@ -109,4 +109,46 @@ class RoulettePredictorEngineTest {
     assertTrue(estimate.estimatedDropSec > 0.0)
     assertTrue(estimate.predictedWheelIndex in 0.0..37.0)
   }
+
+  @Test
+  fun `circular stats distinguishes clustered angles from uniform circle`() {
+    val clustered = DoubleArray(30) { 0.4 + (it % 5) * 0.05 }
+    val statsClustered = StatisticalMath.circularStats(clustered)
+    assertTrue("Expected R > 0.9, got ${statsClustered.resultantLength}", statsClustered.resultantLength > 0.9)
+    assertTrue("Expected Rayleigh p < 0.001, got ${statsClustered.rayleighPValue}", statsClustered.rayleighPValue < 0.001)
+    assertTrue("Expected positive kappa, got ${statsClustered.kappa}", statsClustered.kappa > 5.0)
+
+    val uniform = DoubleArray(36) { (2.0 * Math.PI * it) / 36.0 }
+    val statsUniform = StatisticalMath.circularStats(uniform)
+    assertTrue("Expected R near 0, got ${statsUniform.resultantLength}", statsUniform.resultantLength < 0.05)
+    assertTrue("Expected Rayleigh p > 0.9, got ${statsUniform.rayleighPValue}", statsUniform.rayleighPValue > 0.9)
+  }
+
+  @Test
+  fun `fourier harmonics detect k=1 dipole wheel tilt and ensemble weights sum to one`() {
+    val counts = IntArray(37) { idx -> if (idx in 0..5) 12 else 1 }
+    val harmonics = StatisticalMath.computeFourierHarmonics(counts, maxOrder = 4)
+    val k1 = harmonics.first { it.order == 1 }
+    val maxHigher = harmonics.filter { it.order > 1 }.maxOf { it.powerShare }
+    assertTrue("Expected k=1 ($k1) to dominate higher harmonics ($maxHigher)", k1.powerShare > maxHigher)
+    assertTrue("Expected k=1 tilt harmonic power share > 0.30, got ${k1.powerShare}", k1.powerShare > 0.30)
+
+    val spins =
+      CalibrationSimulator.generateSpins(
+        wheelType = WheelType.EUROPEAN,
+        mode = CalibrationMode.PHYSICAL_TILT_SECTOR,
+        count = 60,
+        seed = 42,
+      )
+    val snapshot =
+      RoulettePredictorEngine.analyze(
+        wheelType = WheelType.EUROPEAN,
+        spins = spins,
+        activeDirection = SpinDirection.CW,
+      )
+    val w = snapshot.modelWeights
+    val totalWeight = w.uniform + w.bayesianSpatial + w.ewmaRecency + w.markovSignature + w.fourierHarmonic + w.liveKinematics
+    assertEquals(1.0, totalWeight, 1e-6)
+    assertTrue(w.fourierHarmonic >= 0.0)
+  }
 }

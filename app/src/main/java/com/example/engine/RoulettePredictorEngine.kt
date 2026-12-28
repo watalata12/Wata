@@ -1,7 +1,13 @@
 package com.example.engine
 
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.ln
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 data class PocketPrediction(
   val pocket: PocketInfo,
@@ -9,6 +15,7 @@ data class PocketPrediction(
   val bayesianProb: Double,
   val ewmaProb: Double,
   val markovProb: Double,
+  val fourierProb: Double,
   val livePhysicsProb: Double,
   val observedCount: Int,
   val expectedCount: Double,
@@ -44,6 +51,7 @@ data class ModelWeights(
   val bayesianSpatial: Double,
   val ewmaRecency: Double,
   val markovSignature: Double,
+  val fourierHarmonic: Double,
   val liveKinematics: Double,
 )
 
@@ -58,6 +66,14 @@ data class OutsideBetProbabilities(
   val dozen1Prob: Double,
   val dozen2Prob: Double,
   val dozen3Prob: Double,
+)
+
+data class SpeedOffsetModel(
+  val sampleCount: Int,
+  val avgWheelRpm: Double,
+  val avgBallLapMs: Double,
+  val predictedOffsetPockets: Double?,
+  val offsetCorrelation: Double,
 )
 
 data class PredictionSnapshot(
@@ -83,11 +99,22 @@ data class PredictionSnapshot(
   val klDivergence: Double,
   val biasVerdict: BiasVerdict,
   val confidenceScore: Double,
+  val walkForwardTop1HitRate: Double?,
   val walkForwardTop5HitRate: Double?,
   val walkForwardBaseline: Double,
   val evaluatedSpins: Int,
   val modelWeights: ModelWeights,
   val hasLiveKinematics: Boolean,
+  // Real circular geometry & round-circle transition metrics
+  val wheelCircularStats: CircularStats,
+  val stepCircularStats: CircularStats,
+  val fourierHarmonics: List<FourierHarmonic>,
+  val dominantStepOffsetPockets: Int,
+  val dominantStepAngleDeg: Double,
+  val speedOffsetModel: SpeedOffsetModel,
+  val repeatHitCount: Int,
+  val lastPocketId: Int?,
+  val lastStepPockets: Int?,
 )
 
 object RoulettePredictorEngine {
@@ -96,7 +123,7 @@ object RoulettePredictorEngine {
   private const val SPATIAL_SIGMA = 1.35
   private const val SPATIAL_BLEND = 0.35
   private const val EWMA_DECAY = 0.94
-  private const val MARKOV_SIGMA = 1.6
+  private const val MARKOV_SIGMA = 1.45
 
   fun analyze(
     wheelType: WheelType,
@@ -110,23 +137,35 @@ object RoulettePredictorEngine {
     val totalSpins = spins.size
     val uniformProb = 1.0 / n.toDouble()
 
-    // 1. Observed counts per wheel index
+    // 1. Observed counts per wheel index + hit angles in radians
     val rawCounts = IntArray(n)
-    for (spin in spins) {
-      val idx = WheelGeometry.pocketById(wheelType, spin.pocketId).wheelIndex
+    val hitAngles = DoubleArray(totalSpins)
+    var repeatHits = 0
+    for (i in spins.indices) {
+      val idx = WheelGeometry.pocketById(wheelType, spins[i].pocketId).wheelIndex
       rawCounts[idx]++
+      hitAngles[i] = (2.0 * PI * idx.toDouble()) / n.toDouble()
+      if (i > 0 && spins[i].pocketId == spins[i - 1].pocketId) {
+        repeatHits++
+      }
     }
 
-    // 2. Model 1: Bayesian Dirichlet-Multinomial + Spatial Gaussian Kernel Smoothing
+    // 2. Real Circular Geometry & DFT Fourier Harmonics (wheel angle / tilt / oval wear)
+    val wheelCircular = StatisticalMath.circularStats(hitAngles)
+    val harmonics = StatisticalMath.computeFourierHarmonics(rawCounts, maxOrder = 4)
+    val fourierProbs = computeFourierDistribution(n, rawCounts, totalSpins, harmonics)
+
+    // 3. Model 1: Bayesian Dirichlet-Multinomial + Spatial Gaussian Kernel Smoothing
     val bayesianProbs = computeBayesianSpatial(n, rawCounts, totalSpins)
 
-    // 3. Model 2: EWMA Recency Decay
+    // 4. Model 2: EWMA Recency Decay
     val ewmaProbs = computeEwma(wheelType, n, spins)
 
-    // 4. Model 3: First-Order Markov Angular Displacement (Dealer Signature)
-    val (markovProbs, offsetBins) = computeMarkovSignature(wheelType, n, spins, activeDirection)
+    // 5. Model 3: Circular-Markov Angular Displacement (round-circle step delta + speed regression)
+    val (markovProbs, offsetBins, stepCircular, speedModel, lastStep) =
+      computeMarkovAndSpeedModel(wheelType, n, spins, activeDirection, liveKinematics)
 
-    // 5. Model 4: Live Physics Rotor-Ball Kinematics (if active)
+    // 6. Model 4: Live Physics Rotor-Ball Kinematics (only when actively calibrated via taps)
     val liveProbs =
       if (liveKinematics != null) {
         computeLivePhysicsDistribution(n, liveKinematics)
@@ -134,7 +173,7 @@ object RoulettePredictorEngine {
         DoubleArray(n) { uniformProb }
       }
 
-    // 6. Statistical Bias Diagnostics (Chi-Square Pocket & 6-Sector + Entropy)
+    // 7. Statistical Bias Diagnostics (Chi-Square Pocket & 6-Sector + Rayleigh + Entropy)
     val expectedPerPocket = if (totalSpins > 0) totalSpins * uniformProb else 0.0
     var chiSqPocket = 0.0
     if (totalSpins > 0) {
@@ -165,14 +204,24 @@ object RoulettePredictorEngine {
     val pValueSector =
       if (totalSpins >= 12) StatisticalMath.chiSquarePValue(chiSqSector, sectorCount - 1) else 1.0
 
-    // 7. Adaptive Ensemble Weighting
-    val weights = computeEnsembleWeights(totalSpins, pValuePocket, pValueSector, liveKinematics)
+    // 8. Adaptive Ensemble Weighting (automatically lifts Markov when dealer step signature is strong,
+    //    and lifts Fourier/Bayesian when wheel-angle clustering is statistically significant!)
+    val weights =
+      computeEnsembleWeights(
+        totalSpins = totalSpins,
+        pValuePocket = pValuePocket,
+        pValueSector = pValueSector,
+        rayleighP = wheelCircular.rayleighPValue,
+        stepRayleighP = stepCircular.rayleighPValue,
+        liveKinematics = liveKinematics,
+      )
     val ensembleProbs =
       DoubleArray(n) { idx ->
         weights.uniform * uniformProb +
           weights.bayesianSpatial * bayesianProbs[idx] +
           weights.ewmaRecency * ewmaProbs[idx] +
           weights.markovSignature * markovProbs[idx] +
+          weights.fourierHarmonic * fourierProbs[idx] +
           weights.liveKinematics * liveProbs[idx]
       }.let { StatisticalMath.normalizeSimplex(it) }
 
@@ -180,7 +229,7 @@ object RoulettePredictorEngine {
     val maxEntropy = ln(n.toDouble())
     val klDiv = StatisticalMath.klDivergenceFromUniform(ensembleProbs)
 
-    // 8. Build PocketPredictions
+    // 9. Build PocketPredictions
     val pocketPredictions =
       pockets.mapIndexed { idx, pocket ->
         PocketPrediction(
@@ -189,6 +238,7 @@ object RoulettePredictorEngine {
           bayesianProb = bayesianProbs[idx],
           ewmaProb = ewmaProbs[idx],
           markovProb = markovProbs[idx],
+          fourierProb = fourierProbs[idx],
           livePhysicsProb = liveProbs[idx],
           observedCount = rawCounts[idx],
           expectedCount = expectedPerPocket,
@@ -235,7 +285,7 @@ object RoulettePredictorEngine {
         val sectorPockets = sectorPocketLists[s]
         val obs = sectorObserved[s]
         val expCount = totalSpins * (sectorPockets.size.toDouble() / n.toDouble())
-        val stdDev = kotlin.math.sqrt(maxOf(1e-9, expCount * (1.0 - sectorPockets.size.toDouble() / n)))
+        val stdDev = sqrt(maxOf(1e-9, expCount * (1.0 - sectorPockets.size.toDouble() / n)))
         val ensProb = sectorPockets.sumOf { ensembleProbs[it.wheelIndex] }
         SectorStat(
           sectorIndex = s,
@@ -252,8 +302,13 @@ object RoulettePredictorEngine {
     // Outside bets
     val outsideBets = computeOutsideBets(pocketPredictions)
 
-    // Verdict & Confidence
-    val minP = minOf(pValuePocket, pValueSector)
+    // Honest statistical verdict combining Chi-Square & Rayleigh circular tests
+    val minP =
+      if (totalSpins >= 12) {
+        minOf(pValuePocket, pValueSector, wheelCircular.rayleighPValue, stepCircular.rayleighPValue)
+      } else {
+        1.0
+      }
     val biasVerdict =
       when {
         totalSpins < 12 -> BiasVerdict.INSUFFICIENT_DATA
@@ -262,16 +317,18 @@ object RoulettePredictorEngine {
         else -> BiasVerdict.UNIFORM
       }
 
-    val confidenceScore =
-      computeConfidenceScore(totalSpins, minP, klDiv, liveKinematics)
+    val confidenceScore = computeConfidenceScore(totalSpins, minP, klDiv, liveKinematics)
 
-    // Walk-Forward Backtest (causal)
-    val (hitRate, evalCount) =
+    // True Causal Walk-Forward Backtest (Top-1 and Top-5 strictly out-of-sample)
+    val (top1Rate, top5Rate, evalCount) =
       if (includeWalkForward && totalSpins >= 15) {
         evaluateWalkForward(wheelType, spins)
       } else {
-        null to 0
+        Triple(null, null, 0)
       }
+
+    val dominantOffset = offsetBins.maxByOrNull { it.weight }?.offsetPockets ?: 0
+    val dominantStepAngleDeg = (dominantOffset.toDouble() / n.toDouble()) * 360.0
 
     return PredictionSnapshot(
       wheelType = wheelType,
@@ -296,11 +353,21 @@ object RoulettePredictorEngine {
       klDivergence = klDiv,
       biasVerdict = biasVerdict,
       confidenceScore = confidenceScore,
-      walkForwardTop5HitRate = hitRate,
+      walkForwardTop1HitRate = top1Rate,
+      walkForwardTop5HitRate = top5Rate,
       walkForwardBaseline = 5.0 / n.toDouble(),
       evaluatedSpins = evalCount,
       modelWeights = weights,
       hasLiveKinematics = liveKinematics != null,
+      wheelCircularStats = wheelCircular,
+      stepCircularStats = stepCircular,
+      fourierHarmonics = harmonics,
+      dominantStepOffsetPockets = dominantOffset,
+      dominantStepAngleDeg = dominantStepAngleDeg,
+      speedOffsetModel = speedModel,
+      repeatHitCount = repeatHits,
+      lastPocketId = spins.lastOrNull()?.pocketId,
+      lastStepPockets = lastStep,
     )
   }
 
@@ -330,31 +397,92 @@ object RoulettePredictorEngine {
     return StatisticalMath.normalizeSimplex(posteriors)
   }
 
+  /**
+   * Reconstructs a smooth circular density on the wheel from DFT harmonics k=1..3
+   * (tilt dipole, oval quadrupole, diamond triad) clamped to positive simplex probabilities.
+   */
+  private fun computeFourierDistribution(
+    n: Int,
+    rawCounts: IntArray,
+    totalSpins: Int,
+    harmonics: List<FourierHarmonic>,
+  ): DoubleArray {
+    if (totalSpins < 8) {
+      return DoubleArray(n) { 1.0 / n.toDouble() }
+    }
+    val damping = (totalSpins / (totalSpins + 24.0)).coerceIn(0.15, 0.85)
+    val scores = DoubleArray(n) { 1.0 }
+    for (idx in 0 until n) {
+      val theta = (2.0 * PI * idx.toDouble()) / n.toDouble()
+      var mod = 0.0
+      for (h in harmonics) {
+        if (h.order <= 3) {
+          val phaseRad = Math.toRadians(h.phaseDeg * h.order)
+          // Weight lower harmonics higher since physical tilt (k=1) & oval wear (k=2) dominate
+          val orderWeight = when (h.order) {
+            1 -> 1.0
+            2 -> 0.55
+            else -> 0.25
+          }
+          mod += h.amplitude * orderWeight * cos(h.order * theta - phaseRad)
+        }
+      }
+      scores[idx] = exp((mod * damping * 1.4).coerceIn(-1.8, 1.8))
+    }
+    // Blend gently with raw pocket proportions for exact mechanical pocket defects
+    val uniform = 1.0 / n.toDouble()
+    val blended = DoubleArray(n) { idx ->
+      val empirical = (rawCounts[idx] + 1.0) / (totalSpins + n.toDouble())
+      0.70 * scores[idx] / scores.sum() + 0.30 * (empirical + uniform) * 0.5
+    }
+    return StatisticalMath.normalizeSimplex(blended)
+  }
+
   private fun computeEwma(wheelType: WheelType, n: Int, spins: List<SpinObservation>): DoubleArray {
     if (spins.isEmpty()) return DoubleArray(n) { 1.0 / n.toDouble() }
-    val weights = DoubleArray(n) { 0.05 } // small Laplace floor
+    val weights = DoubleArray(n) { 0.05 } // Laplace floor
     var decay = 1.0
     for (idx in spins.indices.reversed()) {
       val wheelIdx = WheelGeometry.pocketById(wheelType, spins[idx].pocketId).wheelIndex
       weights[wheelIdx] += decay
-      // mild neighbor spread
       val prev = (wheelIdx - 1 + n) % n
       val next = (wheelIdx + 1) % n
-      weights[prev] += decay * 0.2
-      weights[next] += decay * 0.2
+      weights[prev] += decay * 0.22
+      weights[next] += decay * 0.22
       decay *= EWMA_DECAY
     }
     return StatisticalMath.normalizeSimplex(weights)
   }
 
-  private fun computeMarkovSignature(
+  private data class MarkovSpeedBundle(
+    val probs: DoubleArray,
+    val bins: List<OffsetBin>,
+    val stepCircular: CircularStats,
+    val speedModel: SpeedOffsetModel,
+    val lastStepPockets: Int?,
+  )
+
+  private fun computeMarkovAndSpeedModel(
     wheelType: WheelType,
     n: Int,
     spins: List<SpinObservation>,
     activeDirection: SpinDirection,
-  ): Pair<DoubleArray, List<OffsetBin>> {
+    liveKinematics: LiveKinematicsEstimate?,
+  ): MarkovSpeedBundle {
     val offsetCounts = IntArray(n)
-    val offsetScores = DoubleArray(n) { 0.35 } // uniform Laplace prior
+    val offsetScores = DoubleArray(n) { 0.35 } // Laplace prior
+
+    val stepAngles = mutableListOf<Double>()
+    val stepWeights = mutableListOf<Double>()
+    val rpmPairs = mutableListOf<Pair<Double, Double>>() // (wheelRpm, stepAngleRad)
+    val recordedRpms = mutableListOf<Double>()
+    val recordedBallLaps = mutableListOf<Double>()
+
+    var lastStep: Int? = null
+    for (s in spins) {
+      s.wheelRpm?.takeIf { it > 0.0 }?.let { recordedRpms.add(it) }
+      s.ballLapMs?.takeIf { it > 0.0 }?.let { recordedBallLaps.add(it) }
+    }
 
     for (i in 1 until spins.size) {
       val prevSpin = spins[i - 1]
@@ -368,12 +496,87 @@ object RoulettePredictorEngine {
           (prevIdx - currIdx + n) % n
         }
       offsetCounts[offset]++
+      if (i == spins.lastIndex) {
+        lastStep = offset
+      }
 
-      val directionMatchWeight = if (currSpin.direction == activeDirection) 1.0 else 0.35
+      val directionMatchWeight = if (currSpin.direction == activeDirection) 1.0 else 0.40
+      val stepAngle = (2.0 * PI * offset.toDouble()) / n.toDouble()
+      stepAngles.add(stepAngle)
+      stepWeights.add(directionMatchWeight)
+
+      currSpin.wheelRpm?.takeIf { it > 0.0 }?.let { rpm ->
+        rpmPairs.add(rpm to stepAngle)
+      }
+
+      // Apply recency-weighted circular Gaussian KDE around observed step offset
+      val ageWeight = 0.55 + 0.45 * (i.toDouble() / spins.size.toDouble())
       for (d in 0 until n) {
         val dist = WheelGeometry.circularDistance(n, d, offset)
         if (dist <= 4) {
-          offsetScores[d] += directionMatchWeight * StatisticalMath.circularGaussianKernel(dist, MARKOV_SIGMA)
+          offsetScores[d] +=
+            directionMatchWeight * ageWeight * StatisticalMath.circularGaussianKernel(dist, MARKOV_SIGMA)
+        }
+      }
+    }
+
+    val stepCircular =
+      StatisticalMath.circularStats(stepAngles.toDoubleArray(), stepWeights.toDoubleArray())
+
+    // Speed-to-angle regression (linear-circular correlation: predicts step shift from wheel RPM)
+    val avgRpm = if (recordedRpms.isNotEmpty()) recordedRpms.average() else 0.0
+    val avgLap = if (recordedBallLaps.isNotEmpty()) recordedBallLaps.average() else 0.0
+    var speedCorr = 0.0
+    var speedPredictedOffset: Double? = null
+    if (rpmPairs.size >= 4) {
+      val targetRpm = liveKinematics?.wheelRpm ?: avgRpm
+      val meanRpm = rpmPairs.map { it.first }.average()
+      val varRpm = rpmPairs.sumOf { (it.first - meanRpm) * (it.first - meanRpm) }
+      if (varRpm > 1e-4) {
+        val meanC = rpmPairs.map { cos(it.second) }.average()
+        val meanS = rpmPairs.map { sin(it.second) }.average()
+        var covC = 0.0
+        var covS = 0.0
+        var varC = 0.0
+        var varS = 0.0
+        for ((r, ang) in rpmPairs) {
+          val dr = r - meanRpm
+          val dc = cos(ang) - meanC
+          val ds = sin(ang) - meanS
+          covC += dr * dc
+          covS += dr * ds
+          varC += dc * dc
+          varS += ds * ds
+        }
+        val slopeC = covC / varRpm
+        val slopeS = covS / varRpm
+        val predC = meanC + slopeC * (targetRpm - meanRpm)
+        val predS = meanS + slopeS * (targetRpm - meanRpm)
+        val predAngle = (kotlin.math.atan2(predS, predC) + 2.0 * PI) % (2.0 * PI)
+        speedPredictedOffset = (predAngle / (2.0 * PI)) * n.toDouble()
+        val rC = if (varC > 1e-9) abs(covC) / sqrt(varRpm * varC) else 0.0
+        val rS = if (varS > 1e-9) abs(covS) / sqrt(varRpm * varS) else 0.0
+        speedCorr = maxOf(rC, rS).coerceIn(0.0, 1.0)
+      }
+    }
+
+    val speedModel =
+      SpeedOffsetModel(
+        sampleCount = recordedRpms.size,
+        avgWheelRpm = avgRpm,
+        avgBallLapMs = avgLap,
+        predictedOffsetPockets = speedPredictedOffset,
+        offsetCorrelation = speedCorr,
+      )
+
+    // Blend speed-predicted offset into offset scores when RPM correlation is real
+    if (speedPredictedOffset != null && speedCorr >= 0.35) {
+      val spIdx = (speedPredictedOffset.roundToInt() % n + n) % n
+      val boost = 0.6 * speedCorr * (rpmPairs.size / (rpmPairs.size + 8.0))
+      for (d in 0 until n) {
+        val dist = WheelGeometry.circularDistance(n, d, spIdx)
+        if (dist <= 3) {
+          offsetScores[d] += boost * StatisticalMath.circularGaussianKernel(dist, 1.4)
         }
       }
     }
@@ -385,7 +588,13 @@ object RoulettePredictorEngine {
       }
 
     if (spins.isEmpty()) {
-      return DoubleArray(n) { 1.0 / n.toDouble() } to bins
+      return MarkovSpeedBundle(
+        probs = DoubleArray(n) { 1.0 / n.toDouble() },
+        bins = bins,
+        stepCircular = stepCircular,
+        speedModel = speedModel,
+        lastStepPockets = null,
+      )
     }
 
     val lastIdx = WheelGeometry.pocketById(wheelType, spins.last().pocketId).wheelIndex
@@ -399,7 +608,13 @@ object RoulettePredictorEngine {
         }
       predicted[targetIdx] = offsetProbs[d]
     }
-    return StatisticalMath.normalizeSimplex(predicted) to bins
+    return MarkovSpeedBundle(
+      probs = StatisticalMath.normalizeSimplex(predicted),
+      bins = bins,
+      stepCircular = stepCircular,
+      speedModel = speedModel,
+      lastStepPockets = lastStep,
+    )
   }
 
   private fun computeLivePhysicsDistribution(
@@ -412,7 +627,7 @@ object RoulettePredictorEngine {
     for (i in 0 until n) {
       val rawDist = abs(i - center)
       val circDist = minOf(rawDist, n - rawDist)
-      probs[i] = kotlin.math.exp(-(circDist * circDist) / (2.0 * sigma * sigma))
+      probs[i] = exp(-(circDist * circDist) / (2.0 * sigma * sigma))
     }
     return StatisticalMath.normalizeSimplex(probs)
   }
@@ -421,33 +636,41 @@ object RoulettePredictorEngine {
     totalSpins: Int,
     pValuePocket: Double,
     pValueSector: Double,
+    rayleighP: Double,
+    stepRayleighP: Double,
     liveKinematics: LiveKinematicsEstimate?,
   ): ModelWeights {
-    val sampleMaturity = totalSpins / (totalSpins + 25.0)
-    val biasSignal = (1.0 - minOf(pValuePocket, pValueSector)).coerceIn(0.05, 0.95)
-    val statStrength = (0.25 + 0.75 * sampleMaturity) * (0.45 + 0.55 * biasSignal)
+    val sampleMaturity = totalSpins / (totalSpins + 20.0)
+    val spatialSignal = (1.0 - minOf(pValuePocket, pValueSector, rayleighP)).coerceIn(0.05, 0.98)
+    val stepSignal = (1.0 - stepRayleighP).coerceIn(0.05, 0.98)
+    val statStrength = (0.25 + 0.75 * sampleMaturity) * (0.35 + 0.65 * maxOf(spatialSignal, stepSignal))
+
+    val uniformW = (1.0 - statStrength) * 0.36
+    val bayesW = 0.34 * sampleMaturity + 0.28 * spatialSignal
+    val fourierW = 0.20 * sampleMaturity + 0.24 * spatialSignal
+    val ewmaW = 0.14 * sampleMaturity + 0.10
+    val markovW = 0.22 * sampleMaturity + 0.50 * stepSignal
 
     return if (liveKinematics != null) {
-      val liveWeight = (0.35 + 0.25 * liveKinematics.confidence).coerceIn(0.35, 0.60)
-      val rem = 1.0 - liveWeight
+      val liveW = (0.32 + 0.28 * liveKinematics.confidence).coerceIn(0.32, 0.60)
+      val rem = 1.0 - liveW
+      val sum = uniformW + bayesW + fourierW + ewmaW + markovW
       ModelWeights(
-        uniform = rem * (1.0 - statStrength) * 0.35,
-        bayesianSpatial = rem * (0.45 * statStrength + 0.20),
-        ewmaRecency = rem * 0.20,
-        markovSignature = rem * (0.25 * statStrength + 0.05),
-        liveKinematics = liveWeight,
+        uniform = rem * (uniformW / sum),
+        bayesianSpatial = rem * (bayesW / sum),
+        ewmaRecency = rem * (ewmaW / sum),
+        markovSignature = rem * (markovW / sum),
+        fourierHarmonic = rem * (fourierW / sum),
+        liveKinematics = liveW,
       )
     } else {
-      val uniformW = (1.0 - statStrength) * 0.40
-      val bayesW = 0.48 * statStrength + 0.25
-      val ewmaW = 0.22 * statStrength + 0.15
-      val markovW = 0.30 * statStrength + 0.10
-      val sum = uniformW + bayesW + ewmaW + markovW
+      val sum = uniformW + bayesW + fourierW + ewmaW + markovW
       ModelWeights(
         uniform = uniformW / sum,
         bayesianSpatial = bayesW / sum,
         ewmaRecency = ewmaW / sum,
         markovSignature = markovW / sum,
+        fourierHarmonic = fourierW / sum,
         liveKinematics = 0.0,
       )
     }
@@ -503,20 +726,21 @@ object RoulettePredictorEngine {
     klDivergence: Double,
     liveKinematics: LiveKinematicsEstimate?,
   ): Double {
-    val sampleComponent = (totalSpins / (totalSpins + 30.0)) * 35.0
-    val chiComponent = ((1.0 - minPValue).coerceIn(0.0, 1.0)) * 40.0
-    val klComponent = (klDivergence * 180.0).coerceIn(0.0, 25.0)
-    val liveBonus = (liveKinematics?.confidence ?: 0.0) * 30.0
-    return (sampleComponent + chiComponent + klComponent + liveBonus).coerceIn(5.0, 96.0)
+    val sampleComponent = (totalSpins / (totalSpins + 30.0)) * 30.0
+    val pSignal = ((1.0 - minPValue).coerceIn(0.0, 1.0)) * 42.0
+    val klComponent = (klDivergence * 160.0).coerceIn(0.0, 23.0)
+    val liveBonus = (liveKinematics?.confidence ?: 0.0) * 28.0
+    return (sampleComponent + pSignal + klComponent + liveBonus).coerceIn(5.0, 95.0)
   }
 
   private fun evaluateWalkForward(
     wheelType: WheelType,
     spins: List<SpinObservation>,
-  ): Pair<Double, Int> {
+  ): Triple<Double, Double, Int> {
     val warmup = 10
-    if (spins.size <= warmup) return 0.0 to 0
-    var hits = 0
+    if (spins.size <= warmup) return Triple(0.0, 0.0, 0)
+    var top1Hits = 0
+    var top5Hits = 0
     var evaluated = 0
     val step = if (spins.size > 120) 2 else 1
     for (t in warmup until spins.size step step) {
@@ -529,30 +753,26 @@ object RoulettePredictorEngine {
           liveKinematics = null,
           includeWalkForward = false,
         )
-      val top5Ids = snap.topPockets.map { it.pocket.pocketId }.toSet()
-      if (spins[t].pocketId in top5Ids) {
-        hits++
+      val actualId = spins[t].pocketId
+      if (snap.topPockets.firstOrNull()?.pocket?.pocketId == actualId) {
+        top1Hits++
+      }
+      if (snap.topPockets.any { it.pocket.pocketId == actualId }) {
+        top5Hits++
       }
       evaluated++
     }
-    val rate = if (evaluated > 0) hits.toDouble() / evaluated.toDouble() else 0.0
-    return rate to evaluated
+    return if (evaluated > 0) {
+      Triple(top1Hits.toDouble() / evaluated, top5Hits.toDouble() / evaluated, evaluated)
+    } else {
+      Triple(0.0, 0.0, 0)
+    }
   }
 }
 
 object LiveKinematicsCalculator {
   private const val CRITICAL_DROP_RPM = 18.0
 
-  /**
-   * Computes live rotor & ball kinematics from recent timestamped taps.
-   *
-   * @param wheelZeroTapTimesMs timestamps when pocket '0' passed reference marker
-   * @param ballLapTapTimesMs timestamps when the ball passed reference marker
-   * @param referenceMarkerWheelIndex pocket wheel index aligned with reference marker at last zero tap
-   * @param pocketCount 37 or 38
-   * @param ballOppositeRotor true if ball orbits counter to rotor (standard casino spin)
-   * @param nowMs current epoch millis
-   */
   fun estimate(
     wheelZeroTapTimesMs: List<Long>,
     ballLapTapTimesMs: List<Long>,
@@ -562,14 +782,12 @@ object LiveKinematicsCalculator {
   ): LiveKinematicsEstimate? {
     if (wheelZeroTapTimesMs.size < 2 || ballLapTapTimesMs.size < 3) return null
 
-    // Compute rotor RPM from average of last up to 3 intervals
     val wheelIntervals =
       wheelZeroTapTimesMs.takeLast(4).zipWithNext { a, b -> (b - a).toDouble() }.filter { it > 350.0 }
     if (wheelIntervals.isEmpty()) return null
     val avgWheelRevMs = wheelIntervals.average()
     val wheelRpm = 60_000.0 / avgWheelRevMs
 
-    // Compute ball lap intervals -> instantaneous RPM per lap + linear deceleration
     val ballIntervals =
       ballLapTapTimesMs.takeLast(5).zipWithNext { a, b -> (b - a).toDouble() }.filter { it in 220.0..4500.0 }
     if (ballIntervals.size < 2) return null
@@ -578,7 +796,6 @@ object LiveKinematicsCalculator {
     val lapMidTimesSec =
       ballLapTapTimesMs.takeLast(ballIntervals.size + 1).zipWithNext { a, b -> ((a + b) * 0.5) / 1000.0 }
 
-    // Linear regression of ball RPM vs time to estimate deceleration (RPM/sec)
     val n = lapRpms.size
     val meanT = lapMidTimesSec.average()
     val meanRpm = lapRpms.average()
@@ -597,12 +814,10 @@ object LiveKinematicsCalculator {
     val currentBallRpm = (latestBallRpm - decelRpmPerSec * elapsedSinceLastBallTapSec).coerceAtLeast(CRITICAL_DROP_RPM)
     val remainingDropSec = ((currentBallRpm - CRITICAL_DROP_RPM) / decelRpmPerSec).coerceIn(0.0, 14.0)
 
-    // Rotor revolutions from last zero-pass tap to predicted drop time
     val dropTimestampMs = nowMs + (remainingDropSec * 1000.0).toLong()
     val rotorElapsedSec = (dropTimestampMs - wheelZeroTapTimesMs.last()) / 1000.0
     val rotorRevFraction = (rotorElapsedSec * (wheelRpm / 60.0)) % 1.0
 
-    // Ball position at drop relative to reference marker (usually drops near deflector under marker)
     val ballRevsToDrop = ((currentBallRpm + CRITICAL_DROP_RPM) * 0.5 / 60.0) * remainingDropSec
     val ballPhaseFraction = ballRevsToDrop % 1.0
 
@@ -613,7 +828,6 @@ object LiveKinematicsCalculator {
         (ballPhaseFraction + rotorRevFraction) % 1.0
       }
 
-    // Add calibrated 2.5-pocket forward scatter offset after deflector strike
     val predictedIdx = ((relativeFraction * pocketCount) + 2.5) % pocketCount
     val scatterSigma = (1.6 + remainingDropSec * 0.16).coerceIn(1.6, 3.8)
     val confidence =

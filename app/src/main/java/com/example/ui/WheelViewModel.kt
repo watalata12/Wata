@@ -193,6 +193,20 @@ class WheelViewModel(
       val effectivePhysics =
         if (!curPhy.isSpinInMotion) {
           val tilt = TableTiltEstimator.inferFromWheelDistribution(snapshot)
+          val locked =
+            GeminiPredictorRepository.computePreSpinMathForecast(
+              snapshot = snapshot,
+              recentSpins = bundle.spins,
+              physics = curPhy.copy(
+                tableTiltDeg = tilt.tiltDeg,
+                tableTiltAzimuthDeg = tilt.azimuthDeg,
+                tableTiltSummary = tilt.summary,
+              ),
+              lockForNextSpin = true,
+            )
+          if (wb.aiState !is AiForecastState.Loading) {
+            ScreenWatcherBus.publishAiState(AiForecastState.Ready(locked))
+          }
           curPhy.copy(
             tableTiltDeg = tilt.tiltDeg,
             tableTiltAzimuthDeg = tilt.azimuthDeg,
@@ -270,6 +284,31 @@ class WheelViewModel(
         cloudErrorMessage.value = err.localizedMessage ?: "Failed to save spin."
       }
     }
+  }
+
+  fun logBatchSpins(rawSequence: String): Int {
+    val wheelType = uiState.value.activeSession?.wheelType ?: WheelType.EUROPEAN
+    val parsed =
+      com.example.watcher.NumberOcrParser.parseBatchInput(
+        raw = rawSequence,
+        allowDoubleZero = wheelType == WheelType.AMERICAN,
+      )
+    if (parsed.isEmpty()) return 0
+    val dir = activeDirection.value
+    viewModelScope.launch {
+      val sessionId = uiState.value.activeSession?.id
+        ?: repository.ensureActiveSession().getOrNull()
+        ?: return@launch
+      // User enters oldest->newest or newest->oldest; we append sequentially in the order typed
+      for (id in parsed) {
+        repository.logSpin(
+          sessionId = sessionId,
+          pocketId = id,
+          direction = dir,
+        )
+      }
+    }
+    return parsed.size
   }
 
   fun undoLastSpin() {

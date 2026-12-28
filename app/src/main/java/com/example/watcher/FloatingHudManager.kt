@@ -304,7 +304,7 @@ class FloatingHudManager(
         gravity = Gravity.CENTER_VERTICAL
       }
 
-    aiScanBtn = makeActionPill("Astra Scan", "#FF14532D", "#FF4ADE80") { onAiScanScreen() }
+    aiScanBtn = makeActionPill("Read Hits", "#FF14532D", "#FF4ADE80") { onAiScanScreen() }
     val undoBtn = makeActionPill("Undo", "#FF1E2D2A", "#FFE6F1EE") { onUndoLast() }
     pauseBtn = makeActionPill("Pause", "#FF1E2D2A", "#FFEAB308") { onTogglePause() }
     val stopBtn = makeActionPill("Stop", "#FF3B1219", "#FFF87171") { onStopWatcher() }
@@ -333,67 +333,65 @@ class FloatingHudManager(
       statusView.text = "⏸ PAUSED"
       statusView.setTextColor(Color.parseColor("#FFEAB308"))
     } else if (phy.isSpinInMotion) {
-      statusView.text = "● SPINNING"
+      statusView.text = "🔒 FROZEN"
       statusView.setTextColor(Color.parseColor("#FF4ADE80"))
     } else {
-      statusView.text = "● LIVE"
+      statusView.text = "● LOCKED"
       statusView.setTextColor(Color.parseColor("#FF22C55E"))
     }
 
     val caught = state.lastCaughtSpin
+    val totalSpins = snap?.totalSpins ?: 0
     lastCaughtView.text =
       when {
-        phy.estimatedDropSec > 0.2 -> "Drop ~${String.format("%.1fs", phy.estimatedDropSec)}"
-        caught != null -> "Last ${caught.displayLabel} (#${state.autoCaughtCount})"
-        else -> "Watching wheel"
+        caught != null -> "Last ${caught.displayLabel} · $totalSpins hits"
+        totalSpins > 0 -> "$totalSpins hits logged"
+        else -> "No hits read yet"
       }
 
     collapseBtn.text = if (isCollapsed) "+" else "–"
     expandedContainer.visibility = if (isCollapsed) View.GONE else View.VISIBLE
     pauseBtn.text = if (state.isPaused) "Resume" else "Pause"
-    aiScanBtn.text = if (ai is AiForecastState.Loading) "Scanning…" else "Astra Scan"
+    aiScanBtn.text = if (ai is AiForecastState.Loading) "Reading…" else "Read Hits"
 
     val wheelType = snap?.wheelType ?: WheelType.EUROPEAN
-    val speedStr =
-      if (phy.estimatedBallRpm > 1.0) String.format("%.1f RPM", phy.estimatedBallRpm)
-      else phy.spinCyclePhase.label
-    val decelStr =
-      if (phy.isSpinInMotion && phy.ballDecelRpmPerSec > 0.2) {
-        String.format(" (-%.1f/s)", phy.ballDecelRpmPerSec)
-      } else ""
+    val muDeg = snap?.wheelCircularStats?.meanAngleDeg ?: 0.0
+    val stepPkts = snap?.dominantStepOffsetPockets ?: 0
+    val stepDeg = snap?.dominantStepAngleDeg ?: 0.0
     physicsLineView.text =
-      "$speedStr$decelStr · ${phy.spinBounceCount} bounces · Jump ${String.format("%.2f", phy.bounceImpulseIndex)}"
+      String.format("Angle μ=%.0f° · Step Δ=%d pkts (%.0f°)", muDeg, stepPkts, stepDeg)
     tableTiltLineView.text = "Table: ${phy.tableTiltSummary}"
 
+    // STRICT PRE-SPIN LOCK: never jump target mid-spin!
     val targetId =
       when {
         ai is AiForecastState.Ready -> ai.forecast.primaryPocketId
-        phy.isSpinInMotion && phy.liveKinematicTargetId != null -> phy.liveKinematicTargetId
         else -> snap?.topPockets?.firstOrNull()?.pocket?.pocketId ?: snap?.recommendedCenter?.pocketId ?: 0
       }
     val targetPocket = WheelGeometry.pocketById(wheelType, targetId)
+    val topEntry = snap?.pocketPredictionsByIndex?.firstOrNull { it.pocket.pocketId == targetId }
+    val probPct = (topEntry?.ensembleProb ?: (1.0 / wheelType.pocketCount)) * 100.0
+    val lift = topEntry?.liftOverUniform ?: 1.0
     nextCallBadgeHolder.removeAllViews()
     nextCallBadgeHolder.addView(createSingleNumberBadge(targetPocket))
 
     when (ai) {
       is AiForecastState.Ready -> {
-        val f = ai.forecast
-        nextCallTitleView.text = "PRE-SPIN CALL: ${f.primaryLabel} (${f.confidencePercent}%)"
-        aiReasonView.text = f.reason
+        val labelPrefix = if (phy.isSpinInMotion) "FROZEN MID-SPIN" else "PRE-SPIN LOCK"
+        nextCallTitleView.text = String.format("%s: #%s (%.1f%% · %.2f×)", labelPrefix, targetPocket.displayLabel, probPct, lift)
+        aiReasonView.text = ai.forecast.reason
       }
       is AiForecastState.Loading -> {
-        nextCallTitleView.text = "PRE-SPIN: ${targetPocket.displayLabel} (LIVE)"
-        aiReasonView.text = "Reading ball RPM, bounces & table slope across frames…"
+        nextCallTitleView.text = "READING BOARD HITS…"
+        aiReasonView.text = "Dual-pass OCR scanning past numbers & repeats…"
       }
       is AiForecastState.Error -> {
-        nextCallTitleView.text = "PRE-SPIN MATH: ${targetPocket.displayLabel}"
+        nextCallTitleView.text = "PRE-SPIN: #${targetPocket.displayLabel}"
         aiReasonView.text = ai.message
       }
       is AiForecastState.Idle -> {
-        nextCallTitleView.text = "PRE-SPIN CALL: ${targetPocket.displayLabel}"
-        aiReasonView.text =
-          if (phy.isSpinInMotion) "Tracking live ball speed & bounces — firing Astra AI…"
-          else "Spin the wheel — Astra predicts BEFORE the ball drops."
+        nextCallTitleView.text = "PRE-SPIN: #${targetPocket.displayLabel}"
+        aiReasonView.text = "Tap Read Hits to import all visible numbers before spinning."
       }
     }
 

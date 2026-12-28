@@ -80,7 +80,8 @@ fun AnalyticsScreen(
               style = MaterialTheme.typography.titleMedium,
             )
             WeightBarRow("Bayesian Spatial", snapshot.modelWeights.bayesianSpatial, EmeraldPrimary)
-            WeightBarRow("Markov Signature", snapshot.modelWeights.markovSignature, ChampagneGold)
+            WeightBarRow("Markov Circle Step", snapshot.modelWeights.markovSignature, ChampagneGold)
+            WeightBarRow("Fourier Harmonics", snapshot.modelWeights.fourierHarmonic, Color(0xFFBB86FC))
             WeightBarRow("EWMA Recency", snapshot.modelWeights.ewmaRecency, CyanTelemetry)
             if (snapshot.modelWeights.liveKinematics > 0.0) {
               WeightBarRow("Live Kinematics", snapshot.modelWeights.liveKinematics, Color.White)
@@ -90,6 +91,107 @@ fun AnalyticsScreen(
               snapshot.modelWeights.uniform,
               MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (snapshot.walkForwardTop5HitRate != null) {
+              val top1Pct = (snapshot.walkForwardTop1HitRate ?: 0.0) * 100.0
+              val top5Pct = snapshot.walkForwardTop5HitRate * 100.0
+              val base1Pct = 100.0 / snapshot.wheelType.pocketCount
+              val base5Pct = snapshot.walkForwardBaseline * 100.0
+              Surface(
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = MaterialTheme.shapes.small,
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                  Column {
+                    Text(
+                      text = "Walk-Forward Top-1",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                      text = String.format("%.1f%% (base %.1f%%)", top1Pct, base1Pct),
+                      style = MaterialTheme.typography.labelMedium,
+                      color = if (top1Pct >= base1Pct) EmeraldPrimary else MaterialTheme.colorScheme.onSurface,
+                    )
+                  }
+                  Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                      text = "Walk-Forward Top-5",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                      text = String.format("%.1f%% (base %.1f%%)", top5Pct, base5Pct),
+                      style = MaterialTheme.typography.labelMedium,
+                      color = if (top5Pct >= base5Pct) EmeraldPrimary else MaterialTheme.colorScheme.onSurface,
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // 1b. Wheel Angle & DFT Fourier Harmonics (Tilt / Oval / Diamond)
+      item {
+        val ws = snapshot.wheelCircularStats
+        Card(
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+          shape = MaterialTheme.shapes.medium,
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = "Wheel Angle & Harmonics",
+                style = MaterialTheme.typography.titleMedium,
+              )
+              Text(
+                text = String.format("Rayleigh p=%.3f", ws.rayleighPValue),
+                style = MaterialTheme.typography.labelMedium,
+                color = if (ws.rayleighPValue < 0.05) ChampagneGold else MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Text(
+              text =
+                if (snapshot.totalSpins >= 3) {
+                  String.format(
+                    "Mean angle μ = %.1f° · Resultant R = %.3f · von Mises κ = %.2f · Repeats: %d",
+                    ws.meanAngleDeg,
+                    ws.resultantLength,
+                    ws.kappa,
+                    snapshot.repeatHitCount,
+                  )
+                } else {
+                  "Need at least 3 recorded hits to measure wheel angle clustering."
+                },
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            snapshot.fourierHarmonics.take(3).forEach { harmonic ->
+              val label =
+                when (harmonic.order) {
+                  1 -> "k=1 Tilt Dipole (phase ${String.format("%.0f°", harmonic.phaseDeg)})"
+                  2 -> "k=2 Oval Symmetry (phase ${String.format("%.0f°", harmonic.phaseDeg)})"
+                  3 -> "k=3 Diamond Tri-lobe (phase ${String.format("%.0f°", harmonic.phaseDeg)})"
+                  else -> "k=${harmonic.order} Harmonic (phase ${String.format("%.0f°", harmonic.phaseDeg)})"
+                }
+              WeightBarRow(
+                label = label,
+                fraction = harmonic.powerShare.coerceIn(0.0, 1.0),
+                color = if (harmonic.powerShare >= 0.45 && snapshot.wheelCircularStats.rayleighPValue < 0.05) ChampagneGold else CyanTelemetry,
+              )
+            }
           }
         }
       }
@@ -198,10 +300,32 @@ fun AnalyticsScreen(
               style = MaterialTheme.typography.titleMedium,
             )
             Text(
-              text = "Tracks pocket displacement Δ between consecutive spins to detect dealer release consistency.",
+              text =
+                String.format(
+                  "Dominant step: %+d pkt (%.0f°) · Step R=%.2f (p=%.3f)",
+                  snapshot.dominantStepOffsetPockets,
+                  snapshot.dominantStepAngleDeg,
+                  snapshot.stepCircularStats.resultantLength,
+                  snapshot.stepCircularStats.rayleighPValue,
+                ),
               style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              color = if (snapshot.stepCircularStats.rayleighPValue < 0.05) ChampagneGold else MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (snapshot.speedOffsetModel.sampleCount > 0) {
+              val spd = snapshot.speedOffsetModel
+              Text(
+                text =
+                  String.format(
+                    "Speed-offset regression: n=%d · avg %.1f RPM · corr r=%.2f%s",
+                    spd.sampleCount,
+                    spd.avgWheelRpm,
+                    spd.offsetCorrelation,
+                    spd.predictedOffsetPockets?.let { String.format(" · pred %+.1f pkt", it) } ?: "",
+                  ),
+                style = MaterialTheme.typography.labelSmall,
+                color = CyanTelemetry,
+              )
+            }
             MarkovOffsetHistogram(bins = snapshot.markovOffsetBins)
           }
         }

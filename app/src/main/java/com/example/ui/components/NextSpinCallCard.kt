@@ -81,32 +81,18 @@ fun NextSpinCallCard(
 
   val primaryPocketId =
     readyForecast?.primaryPocketId
-      ?: (if (physics.isSpinInMotion) physics.liveKinematicTargetId else null)
       ?: snapshot.topPockets.firstOrNull()?.pocket?.pocketId
       ?: snapshot.recommendedCenter.pocketId
   val primaryPocket = WheelGeometry.pocketById(wheelType, primaryPocketId)
-
-  val confidencePct =
-    readyForecast?.confidencePercent ?: snapshot.confidenceScore.toInt()
-
-  val speedSummary =
-    readyForecast?.ballSpeedAssessment
-      ?: if (physics.estimatedBallRpm > 1.0) {
-        val lapSec = if (physics.ballLapMs > 0.0) String.format("%.2fs/lap", physics.ballLapMs / 1000.0) else ""
-        val rotorTxt = if (physics.estimatedRotorRpm > 0.5) " · Rotor ${String.format("%.1f", physics.estimatedRotorRpm)} RPM" else ""
-        "${String.format("%.1f RPM", physics.estimatedBallRpm)} ($lapSec)$rotorTxt"
-      } else {
-        "${physics.spinCyclePhase.label} (waiting for spin)"
-      }
-
-  val bounceSummary =
-    if (physics.isSpinInMotion || physics.spinBounceCount > 0) {
-      "${physics.spinBounceCount} bounces · Jump ${String.format("%.2f", physics.bounceImpulseIndex)}"
-    } else {
-      readyForecast?.bounceAndAngleAssessment ?: "0 bounces · Jump 0.00"
-    }
-
-  val tableTiltText = physics.tableTiltSummary
+  val primaryPred =
+    snapshot.pocketPredictionsByIndex.firstOrNull { it.pocket.pocketId == primaryPocketId }
+  val topProbPct = (primaryPred?.ensembleProb ?: (1.0 / wheelType.pocketCount)) * 100.0
+  val topLift = primaryPred?.liftOverUniform ?: 1.0
+  val isSpinInMotion = physics.isSpinInMotion
+  val lockBadgeText = if (isSpinInMotion) "FROZEN MID-SPIN" else "LOCKED · BEFORE SPIN"
+  val lockBadgeColor = if (isSpinInMotion) ChampagneGold else EmeraldPrimary
+  val wheelAngleStats = snapshot.wheelCircularStats
+  val stepStats = snapshot.stepCircularStats
 
   Card(
     modifier = modifier.fillMaxWidth(),
@@ -126,6 +112,7 @@ fun NextSpinCallCard(
         Row(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(6.dp),
+          modifier = Modifier.weight(1f),
         ) {
           Icon(
             imageVector = Icons.Filled.AutoAwesome,
@@ -134,30 +121,34 @@ fun NextSpinCallCard(
             modifier = Modifier.size(20.dp),
           )
           Text(
-            text = "ASTRA 6.3 · DEFINITIVE NUMBER",
+            text = "PRE-SPIN MATH CALL",
             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
             color = ChampagneGold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
         }
 
         Surface(
-          color = EmeraldPrimary.copy(alpha = 0.2f),
+          color = lockBadgeColor.copy(alpha = 0.2f),
           shape = MaterialTheme.shapes.small,
+          border = BorderStroke(1.dp, lockBadgeColor.copy(alpha = 0.55f)),
         ) {
           Text(
-            text = "$confidencePct% CERTAINTY",
-            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-            color = EmeraldPrimary,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            text = lockBadgeText,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+            color = lockBadgeColor,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
           )
         }
       }
 
-      // Giant Hero Number & Direct Assessment
+      // Giant Hero Number & Honest Edge Readout
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(20.dp),
+        horizontalArrangement = Arrangement.spacedBy(18.dp),
       ) {
         val heroBg =
           when (primaryPocket.color) {
@@ -184,22 +175,89 @@ fun NextSpinCallCard(
           modifier = Modifier.weight(1f),
           verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Text(
+              text = "CALL #${primaryPocket.displayLabel}",
+              style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+            Surface(
+              color = if (topLift >= 1.25) ChampagneGold.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surface,
+              shape = MaterialTheme.shapes.small,
+            ) {
+              Text(
+                text = String.format("%.1f%% · %.2f×", topProbPct, topLift),
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                color = if (topLift >= 1.25) ChampagneGold else EmeraldPrimary,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+              )
+            }
+          }
           Text(
-            text = "PLAY NUMBER ${primaryPocket.displayLabel} (${primaryPocket.color.name})",
-            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-            color = MaterialTheme.colorScheme.onSurface,
+            text =
+              if (lastHitPocketId != null) {
+                val lastHitPocket = WheelGeometry.pocketById(wheelType, lastHitPocketId)
+                "Last hit: #${lastHitPocket.displayLabel} · ${snapshot.totalSpins} hits · p=${String.format("%.3f", snapshot.pValueSector)}"
+              } else {
+                "No spins read yet · Start Watch or add past hits"
+              },
+            style = MaterialTheme.typography.labelMedium,
+            color = ChampagneGold,
           )
           Text(
-            text = "Assessed across ${snapshot.totalSpins} spins, ball RPM, bounce impulse, table tilt & Dirichlet-Bayes inference.",
+            text =
+              if (isSpinInMotion) {
+                "Ball is spinning — target stays frozen until the next round lands."
+              } else {
+                "Locked before spin using wheel angle, Fourier tilt, circle step & speed regression."
+              },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
-          if (lastHitPocketId != null) {
-            val lastHitPocket = WheelGeometry.pocketById(wheelType, lastHitPocketId)
-            Text(
-              text = "Last hit: #${lastHitPocket.displayLabel} (${lastHitPocket.color.name})",
-              style = MaterialTheme.typography.labelMedium,
-              color = ChampagneGold,
+        }
+      }
+
+      // Compact real circular math telemetry strip
+      Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.small,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          PhysicsMetricRow(
+            label = "Wheel angle μ / R",
+            value =
+              if (snapshot.totalSpins >= 3) {
+                String.format("%.1f° · R=%.2f (p=%.3f)", wheelAngleStats.meanAngleDeg, wheelAngleStats.resultantLength, wheelAngleStats.rayleighPValue)
+              } else {
+                "Need ≥3 hits"
+              },
+          )
+          PhysicsMetricRow(
+            label = "Circle step Δ (${snapshot.activeDirection.name})",
+            value =
+              if (snapshot.totalSpins >= 3) {
+                String.format("%+d pkt (%.0f°) · R=%.2f", snapshot.dominantStepOffsetPockets, snapshot.dominantStepAngleDeg, stepStats.resultantLength)
+              } else {
+                "Need ≥3 hits"
+              },
+          )
+          if (physics.estimatedBallRpm > 1.0 || snapshot.speedOffsetModel.sampleCount > 0) {
+            PhysicsMetricRow(
+              label = "Speed / offset fit",
+              value =
+                if (physics.estimatedBallRpm > 1.0) {
+                  String.format("Ball %.1f RPM · n=%d", physics.estimatedBallRpm, snapshot.speedOffsetModel.sampleCount)
+                } else {
+                  String.format("Avg %.1f RPM · r=%.2f", snapshot.speedOffsetModel.avgWheelRpm, snapshot.speedOffsetModel.offsetCorrelation)
+                },
             )
           }
         }
@@ -217,7 +275,7 @@ fun NextSpinCallCard(
               color = ChampagneGold,
             )
             Text(
-              text = "Astra AI is analyzing ball RPM, bounces, table slope & bias before drop…",
+              text = "Recomputing circular math & scanning visible history…",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -232,7 +290,7 @@ fun NextSpinCallCard(
         }
         is AiForecastState.Error -> {
           Text(
-            text = "AI error: ${aiState.message}",
+            text = "Scan error: ${aiState.message}",
             style = MaterialTheme.typography.bodySmall,
             color = CrimsonAlert,
           )
@@ -241,9 +299,9 @@ fun NextSpinCallCard(
           Text(
             text =
               if (snapshot.totalSpins == 0) {
-                "Start Watch and switch to your roulette table — Astra auto-predicts BEFORE the ball drops."
+                "Start Watch and switch to your roulette table — OCR imports all visible past hits and locks the call before each spin."
               } else {
-                "Tap Ask Astra AI for an immediate 1-number pre-spin call using table tilt & wheel bias."
+                "Tap Refresh Call to recompute and lock the next pre-spin number."
               },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -267,7 +325,7 @@ fun NextSpinCallCard(
           )
           Spacer(Modifier.width(5.dp))
           Text(
-            text = if (isWatcherRunning) "Astra Scan" else "Start Watch",
+            text = if (isWatcherRunning) "Read Hits" else "Start Watch",
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
@@ -287,7 +345,7 @@ fun NextSpinCallCard(
           )
           Spacer(Modifier.width(5.dp))
           Text(
-            text = "Ask Astra AI",
+            text = "Refresh Call",
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
@@ -300,7 +358,7 @@ fun NextSpinCallCard(
         ) {
           Icon(
             imageVector = Icons.Filled.Psychology,
-            contentDescription = "Astra AI Tactician",
+            contentDescription = "Math breakdown",
             tint = if (showTacticianBar) ChampagneGold else MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
@@ -323,7 +381,7 @@ fun NextSpinCallCard(
               verticalAlignment = Alignment.CenterVertically,
             ) {
               Text(
-                text = "ASTRA AI TACTICIAN",
+                text = "MATH BREAKDOWN",
                 style = MaterialTheme.typography.labelMedium,
                 color = EmeraldPrimary,
               )
@@ -335,7 +393,7 @@ fun NextSpinCallCard(
                   },
                   modifier = Modifier.testTag("close_astra_tactician_btn"),
                 ) {
-                  Icon(Icons.Filled.Close, contentDescription = "Close Astra Tactician")
+                  Icon(Icons.Filled.Close, contentDescription = "Close math breakdown")
                 }
               }
             }
@@ -347,7 +405,7 @@ fun NextSpinCallCard(
               val presets =
                 listOf(
                   "Why ${primaryPocket.displayLabel}?",
-                  "Analyze tilt & bounce",
+                  "Analyze angle & step",
                   "Bias vs random check",
                 )
               presets.forEach { q ->
@@ -366,7 +424,7 @@ fun NextSpinCallCard(
               OutlinedTextField(
                 value = customPrompt,
                 onValueChange = { customPrompt = it },
-                placeholder = { Text("Ask Astra AI about speed, bias, tilt…") },
+                placeholder = { Text("Ask about angle, step, Fourier, p-value…") },
                 singleLine = true,
                 modifier = Modifier.weight(1f).testTag("astra_question_input"),
               )
@@ -383,7 +441,7 @@ fun NextSpinCallCard(
               ) {
                 Icon(
                   imageVector = Icons.AutoMirrored.Filled.Send,
-                  contentDescription = "Send question to Astra AI",
+                  contentDescription = "Ask math breakdown",
                   tint = ChampagneGold,
                 )
               }
@@ -398,7 +456,7 @@ fun NextSpinCallCard(
                 ) {
                   CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
                   Text(
-                    text = "Astra AI thinking…",
+                    text = "Calculating…",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                   )

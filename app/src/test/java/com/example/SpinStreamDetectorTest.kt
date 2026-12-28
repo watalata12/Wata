@@ -146,7 +146,7 @@ class SpinStreamDetectorTest {
   @Test
   fun `self ui marker detector and status bar exclusion filter non-table numbers`() {
     assertEquals(true, NumberOcrParser.looksLikeSelfUi("WheelPulse Table 1 NEXT NUMBER"))
-    assertEquals(true, NumberOcrParser.looksLikeSelfUi("Astra AI · 44 spins Significant Bias"))
+    assertEquals(true, NumberOcrParser.looksLikeSelfUi("Bias Diagnostics · Significant Bias"))
     assertEquals(false, NumberOcrParser.looksLikeSelfUi("Winning Number 17 Red"))
 
     val elements =
@@ -190,5 +190,74 @@ class SpinStreamDetectorTest {
     val tiltedEstimate = TableTiltEstimator.inferFromWheelDistribution(snapshot = snapshot)
     assertTrue("Expected table tilt > 0.35 deg, got ${tiltedEstimate.tiltDeg}", tiltedEstimate.tiltDeg > 0.35)
     assertTrue("Expected target arc in summary, got ${tiltedEstimate.summary}", tiltedEstimate.summary.contains("#"))
+  }
+
+  @Test
+  fun `ocr strip extractor, dual-pass merger, and batch parser handle repeats cleanly`() {
+    val mixed =
+      listOf(
+        // Main history row around y=120
+        ParsedPocketToken(17, "17", 40f, 105f, 30f, 55f, 120f),
+        ParsedPocketToken(17, "17", 90f, 106f, 30f, 105f, 121f),
+        ParsedPocketToken(0, "0", 140f, 104f, 30f, 155f, 119f),
+        ParsedPocketToken(32, "32", 190f, 105f, 30f, 205f, 120f),
+        // Stray UI badge at y=400
+        ParsedPocketToken(5, "5", 300f, 380f, 40f, 320f, 400f),
+      )
+    val strip = NumberOcrParser.extractHistoryStrip(mixed)
+    assertEquals(listOf(17, 17, 0, 32), strip.map { it.pocketId })
+
+    val secondary =
+      listOf(
+        // Duplicate of 17 at x=56,y=121 (should dedupe)
+        ParsedPocketToken(17, "17", 41f, 106f, 30f, 56f, 121f),
+        // Extra badge missed by primary pass (should be kept)
+        ParsedPocketToken(24, "24", 240f, 105f, 30f, 255f, 120f),
+      )
+    val merged = NumberOcrParser.mergeTokenPasses(strip, secondary)
+    assertEquals(listOf(17, 17, 0, 32, 24), merged.map { it.pocketId })
+
+    val batchEu = NumberOcrParser.parseBatchInput("17, 32 0, 00, 37, 5; 5", allowDoubleZero = false)
+    assertEquals(listOf(17, 32, 0, 5, 5), batchEu)
+    val batchUs = NumberOcrParser.parseBatchInput("17, 00, 5", allowDoubleZero = true)
+    assertEquals(listOf(17, WheelGeometry.DOUBLE_ZERO_ID, 5), batchUs)
+  }
+
+  @Test
+  fun `auto hybrid mode detects strip shift with repeat and pre-spin forecast uses exact pocket id`() {
+    val detector = SpinStreamDetector(requiredStabilityFrames = 2)
+    fun strip(vararg nums: Int): List<ParsedPocketToken> =
+      nums.mapIndexed { idx, id ->
+        ParsedPocketToken(id, id.toString(), 40f + idx * 50f, 60f, 30f, 55f + idx * 50f, 75f)
+      }
+
+    // Stabilize baseline [10, 23, 8]
+    assertNull(detector.onFrame(strip(10, 23, 8), WatcherDetectionMode.AUTO_HYBRID))
+    assertNull(detector.onFrame(strip(10, 23, 8), WatcherDetectionMode.AUTO_HYBRID))
+    assertEquals(listOf(10, 23, 8), detector.stabilizedHistoryStrip())
+
+    // Shift in new hit 10 (repeat) on left
+    assertNull(detector.onFrame(strip(10, 10, 23, 8), WatcherDetectionMode.AUTO_HYBRID))
+    assertEquals(10, detector.onFrame(strip(10, 10, 23, 8), WatcherDetectionMode.AUTO_HYBRID))
+
+    val spins =
+      listOf(0, 32, 15, 0, 32, 15, 26, 0, 32, 15, 0, 32).mapIndexed { idx, id ->
+        SpinObservation(
+          id = idx + 1L,
+          pocketId = id,
+          direction = SpinDirection.CW,
+          timestampMs = 1_000_000L + idx * 5_000L,
+        )
+      }
+    val snapshot = RoulettePredictorEngine.analyze(WheelType.EUROPEAN, spins, SpinDirection.CW)
+    val forecast =
+      GeminiPredictorRepository.computePreSpinMathForecast(
+        snapshot = snapshot,
+        recentSpins = spins,
+        physics = com.example.watcher.PhysicsTelemetrySnapshot(),
+      )
+    assertEquals(snapshot.topPockets.first().pocket.pocketId, forecast.primaryPocketId)
+    assertTrue(forecast.isPreSpinCall)
+    assertTrue(forecast.isLockedForSpin)
   }
 }

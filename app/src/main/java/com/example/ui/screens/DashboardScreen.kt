@@ -518,9 +518,9 @@ private fun InspectedPocketPanel(
         horizontalArrangement = Arrangement.SpaceBetween,
       ) {
         MiniMetric("Bayesian", String.format("%.2f%%", prediction.bayesianProb * 100))
-        MiniMetric("EWMA", String.format("%.2f%%", prediction.ewmaProb * 100))
+        MiniMetric("Fourier", String.format("%.2f%%", prediction.fourierProb * 100))
         MiniMetric("Markov", String.format("%.2f%%", prediction.markovProb * 100))
-        MiniMetric("Live", String.format("%.2f%%", prediction.livePhysicsProb * 100))
+        MiniMetric("EWMA", String.format("%.2f%%", prediction.ewmaProb * 100))
       }
     }
   }
@@ -660,11 +660,13 @@ private fun BiasDiagnosticsCard(snapshot: com.example.engine.PredictionSnapshot)
               )
               Column {
                 Text(
-                  text = "Walk-Forward Top-5 Hit Rate",
+                  text = "Walk-Forward Top-5 / Top-1 Hit Rate",
                   style = MaterialTheme.typography.labelLarge,
                 )
+                val top1Str =
+                  snapshot.walkForwardTop1HitRate?.let { String.format(" · Top-1 %.1f%%", it * 100.0) } ?: ""
                 Text(
-                  text = "Evaluated across ${snapshot.evaluatedSpins} causal spins (baseline ${String.format("%.1f%%", snapshot.walkForwardBaseline * 100)})",
+                  text = "Across ${snapshot.evaluatedSpins} causal spins (base ${String.format("%.1f%%", snapshot.walkForwardBaseline * 100)})$top1Str",
                   style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

@@ -25,10 +25,15 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -54,10 +59,13 @@ fun SpinInputSheet(
   spinCount: Int,
   onToggleDirection: () -> Unit,
   onLogSpin: (Int) -> Unit,
+  onLogBatchSpins: (String) -> Int = { 0 },
   onUndoSpin: () -> Unit,
   onDismiss: () -> Unit,
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+  var batchText by rememberSaveable { mutableStateOf("") }
+  var batchFeedback by rememberSaveable { mutableStateOf<String?>(null) }
   ModalBottomSheet(
     onDismissRequest = onDismiss,
     sheetState = sheetState,
@@ -114,7 +122,50 @@ fun SpinInputSheet(
         }
       }
 
-      Spacer(Modifier.height(12.dp))
+      Spacer(Modifier.height(10.dp))
+
+      // Batch paste/entry for past hits (oldest → newest)
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        OutlinedTextField(
+          value = batchText,
+          onValueChange = {
+            batchText = it
+            batchFeedback = null
+          },
+          placeholder = { Text("Paste past hits: 17, 32, 0, 5, 24") },
+          singleLine = true,
+          modifier = Modifier.weight(1f).testTag("batch_spin_input"),
+        )
+        FilledTonalButton(
+          onClick = {
+            val added = onLogBatchSpins(batchText)
+            if (added > 0) {
+              batchFeedback = "Added $added hits"
+              batchText = ""
+            } else {
+              batchFeedback = "No valid numbers"
+            }
+          },
+          enabled = batchText.isNotBlank(),
+          modifier = Modifier.height(52.dp).testTag("batch_spin_add_btn"),
+        ) {
+          Text("Add")
+        }
+      }
+      if (batchFeedback != null) {
+        Spacer(Modifier.height(4.dp))
+        Text(
+          text = batchFeedback!!,
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.primary,
+        )
+      }
+
+      Spacer(Modifier.height(10.dp))
 
       // Zero / Double-Zero Row
       Row(

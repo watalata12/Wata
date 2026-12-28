@@ -1,16 +1,14 @@
 package com.example.watcher
 
 /**
- * Stateful temporal filter that converts noisy frame-by-frame OCR pocket detections
- * into clean, deduplicated spin outcomes.
+ * Stateful temporal filter that converts frame-by-frame OCR pocket detections into clean,
+ * deduplicated spin outcomes.
  *
- * - In [WatcherDetectionMode.RESULT_POPUP], picks the most prominent pocket number,
- *   requires 2 consecutive matching frames to eliminate spin-animation flicker,
- *   and suppresses duplicates until the number disappears for >= 3 frames or changes.
- * - In [WatcherDetectionMode.HISTORY_STRIP], reads a left-to-right row of recent pockets,
- *   stabilizes the sequence over 2 consecutive frames, and detects when a new spin
- *   shifts into the front (left) or back (right) of the strip—catching even back-to-back
- *   identical repeats.
+ * Supports:
+ * - [WatcherDetectionMode.AUTO_HYBRID]: watches BOTH the history strip (including back-to-back
+ *   repeats) AND large winning-number popups simultaneously.
+ * - [WatcherDetectionMode.RESULT_POPUP]: logs large winning numbers when they stabilize on screen.
+ * - [WatcherDetectionMode.HISTORY_STRIP]: tracks a row of recent pockets and catches shifts.
  */
 class SpinStreamDetector(
   private val requiredStabilityFrames: Int = 2,
@@ -37,11 +35,41 @@ class SpinStreamDetector(
     stripLastCommittedSeq = null
   }
 
+  /**
+   * Returns the latest confirmed single spin ID (if a brand-new spin just arrived).
+   * For initial bulk history import, inspect [stripLastCommittedSeq] via [extractInitialStrip].
+   */
   fun onFrame(tokens: List<ParsedPocketToken>, mode: WatcherDetectionMode): Int? =
     when (mode) {
       WatcherDetectionMode.RESULT_POPUP -> processPopupFrame(tokens)
       WatcherDetectionMode.HISTORY_STRIP -> processHistoryStripFrame(tokens)
+      WatcherDetectionMode.AUTO_HYBRID -> {
+        val stripHit = processHistoryStripFrame(tokens)
+        if (stripHit != null) {
+          stripHit
+        } else {
+          // Only fall back to popup detection when a clearly prominent single badge dominates
+          val prominent = pickProminentPopupToken(tokens)
+          if (prominent != null) processPopupFrame(listOf(prominent)) else null
+        }
+      }
     }
+
+  /**
+   * Returns the current stabilized strip sequence (newest-first) for initial history import
+   * when the watcher first sees a roulette board.
+   */
+  fun stabilizedHistoryStrip(): List<Int>? = stripLastCommittedSeq
+
+  private fun pickProminentPopupToken(tokens: List<ParsedPocketToken>): ParsedPocketToken? {
+    if (tokens.isEmpty()) return null
+    val largest = tokens.maxByOrNull { it.height } ?: return null
+    if (tokens.size == 1) return largest
+    val sortedHeights = tokens.map { it.height }.sortedDescending()
+    val second = sortedHeights.getOrNull(1) ?: 0f
+    // Winning popup banner is noticeably taller than surrounding history strip chips
+    return if (largest.height >= second * 1.45f) largest else null
+  }
 
   private fun processPopupFrame(tokens: List<ParsedPocketToken>): Int? {
     if (tokens.isEmpty()) {
@@ -58,8 +86,6 @@ class SpinStreamDetector(
     }
 
     popupAbsentCount = 0
-
-    // Prefer the largest / tallest number on screen in the scan region
     val primary = tokens.maxByOrNull { it.height } ?: return null
     val candidate = primary.pocketId
 
@@ -85,12 +111,12 @@ class SpinStreamDetector(
       return null
     }
 
-    // Order left-to-right (grouping rows roughly by 28px vertical bands)
-    val ordered =
-      tokens
-        .sortedWith(compareBy<ParsedPocketToken>({ (it.centerY / 28f).toInt() }, { it.centerX }))
-        .map { it.pocketId }
-        .take(10)
+    val ordered = NumberOcrParser.extractHistoryStrip(tokens).map { it.pocketId }.take(14)
+    if (ordered.size < 2) {
+      stripPendingSeq = null
+      stripPendingStreak = 0
+      return null
+    }
 
     if (ordered == stripPendingSeq) {
       stripPendingStreak++
@@ -105,7 +131,7 @@ class SpinStreamDetector(
 
     val prev = stripLastCommittedSeq
     if (prev == null) {
-      // Establish baseline strip without mass-logging historical numbers
+      // Establish baseline strip without duplicating individual shifts
       stripLastCommittedSeq = ordered
       return null
     }
@@ -114,7 +140,6 @@ class SpinStreamDetector(
       return null
     }
 
-    // Detect single-item prepend on left (most roulette strips put newest on left)
     val detected = detectShiftNewNumber(prev, ordered)
     stripLastCommittedSeq = ordered
     return detected

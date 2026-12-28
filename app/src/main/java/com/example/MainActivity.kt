@@ -214,6 +214,7 @@ private fun WheelPulseRoot() {
     onToggleDirection = viewModel::toggleDirection,
     onSetWheelType = viewModel::setWheelType,
     onLogSpin = viewModel::logSpin,
+    onLogBatchSpins = viewModel::logBatchSpins,
     onUndoSpin = viewModel::undoLastSpin,
     onInspectPocket = viewModel::inspectPocket,
     onTapWheelZero = viewModel::tapWheelZeroPass,
@@ -263,6 +264,7 @@ fun WheelPulseApp(
   onToggleDirection: () -> Unit,
   onSetWheelType: (com.example.engine.WheelType) -> Unit,
   onLogSpin: (Int) -> Unit,
+  onLogBatchSpins: (String) -> Int = { 0 },
   onUndoSpin: () -> Unit,
   onInspectPocket: (Int?) -> Unit,
   onTapWheelZero: () -> Unit,
@@ -443,6 +445,7 @@ fun WheelPulseApp(
           spinCount = uiState.spins.size,
           onToggleDirection = onToggleDirection,
           onLogSpin = onLogSpin,
+          onLogBatchSpins = onLogBatchSpins,
           onUndoSpin = onUndoSpin,
           onDismiss = { onOpenNumberPad(false) },
         )

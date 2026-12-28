@@ -458,11 +458,11 @@ fun AutoWatcherControlDeck(
             Icon(Icons.Filled.Radar, contentDescription = null, tint = ChampagneGold)
             Column {
               Text(
-                text = "Predict Before Ball Drops",
+                text = "Lock Call Before Spin",
                 style = MaterialTheme.typography.titleSmall,
               )
               Text(
-                text = "Auto-triggers Astra AI vision during ball orbit/decel BEFORE it lands",
+                text = "Freezes the predicted number while the ball spins so it never jumps mid-round",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -488,11 +488,11 @@ fun AutoWatcherControlDeck(
             Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = EmeraldPrimary)
             Column {
               Text(
-                text = "Refresh AI After Spin Lands",
+                text = "Auto-Update After Hit Lands",
                 style = MaterialTheme.typography.titleSmall,
               )
               Text(
-                text = "Updates baseline forecast as soon as each winning pocket is logged",
+                text = "Recomputes and locks the next pre-spin number as soon as each winning pocket is read",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )

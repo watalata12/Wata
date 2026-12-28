@@ -15,33 +15,37 @@ enum class ScanRegionPreset(
   val leftFraction: Float,
   val rightFraction: Float,
 ) {
-  TOP_BANNER("Top Banner", 0.04f, 0.30f, 0.04f, 0.96f),
-  CENTER_ZONE("Center Result", 0.25f, 0.65f, 0.10f, 0.90f),
-  BOTTOM_STRIP("Bottom Strip", 0.66f, 0.92f, 0.04f, 0.96f),
   FULL_SCREEN("Full Screen", 0.04f, 0.94f, 0.02f, 0.98f),
+  TOP_BANNER("Top Banner", 0.04f, 0.34f, 0.02f, 0.98f),
+  CENTER_ZONE("Center Result", 0.22f, 0.68f, 0.06f, 0.94f),
+  BOTTOM_STRIP("Bottom Strip", 0.62f, 0.94f, 0.02f, 0.98f),
 }
 
 enum class WatcherDetectionMode(
   val label: String,
   val description: String,
 ) {
-  RESULT_POPUP(
-    "Winning Number",
-    "Logs new winning numbers when they appear & stabilize on screen.",
+  AUTO_HYBRID(
+    "Auto (Strip + Popup)",
+    "Reads both the row of previous hits AND winning number popups automatically.",
   ),
   HISTORY_STRIP(
     "History Strip",
     "Watches a row of recent numbers & catches back-to-back repeats.",
   ),
+  RESULT_POPUP(
+    "Winning Number",
+    "Logs new winning numbers when they appear & stabilize on screen.",
+  ),
 }
 
 data class WatcherConfig(
-  val regionPreset: ScanRegionPreset = ScanRegionPreset.TOP_BANNER,
-  val detectionMode: WatcherDetectionMode = WatcherDetectionMode.RESULT_POPUP,
+  val regionPreset: ScanRegionPreset = ScanRegionPreset.FULL_SCREEN,
+  val detectionMode: WatcherDetectionMode = WatcherDetectionMode.AUTO_HYBRID,
   val showFloatingHud: Boolean = true,
   val autoPredictBeforeDrop: Boolean = true,
   val autoAiOnSpin: Boolean = true,
-  val scanIntervalMs: Long = 700L,
+  val scanIntervalMs: Long = 380L,
 )
 
 data class AutoCaughtSpin(
