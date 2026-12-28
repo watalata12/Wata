@@ -25,6 +25,13 @@ data class ParsedPocketToken(
   val centerY: Float,
 )
 
+data class ExtractedHistory(
+  val tokens: List<ParsedPocketToken>,
+  val isStatsGrid: Boolean,
+  val gridRowCount: Int,
+  val gridColumnCount: Int,
+)
+
 object NumberOcrParser {
 
   private val DISALLOWED_ATTACHED_CHARS =
@@ -121,14 +128,116 @@ object NumberOcrParser {
     return results
   }
 
-  /**
-   * Orders detected tokens into the dominant horizontal history strip (newest-first, left-to-right).
-   * Groups tokens by adaptive vertical row band so tiny badges and large banners both sort accurately.
-   */
-  fun extractHistoryStrip(tokens: List<ParsedPocketToken>): List<ParsedPocketToken> {
-    if (tokens.isEmpty()) return emptyList()
-    if (tokens.size == 1) return tokens
+  private val STATS_HEADER_MARKERS =
+    listOf(
+      "last 500",
+      "last 200",
+      "last 100",
+      "last 50",
+      "recent rounds",
+      "statistics",
+      "hot/cold",
+      "hot / cold",
+    )
 
+  /**
+   * Returns true when recognized screen text matches a roulette Statistics / LAST 500 history modal
+   * so the watcher can suppress false scrolling motion locks and import the entire multi-row grid.
+   */
+  fun isStatisticsText(fullRecognizedText: String): Boolean {
+    if (fullRecognizedText.isBlank()) return false
+    val lower = fullRecognizedText.lowercase()
+    return STATS_HEADER_MARKERS.any { it in lower }
+  }
+
+  /**
+   * Extracts ALL historical roulette badges from either:
+   * - A multi-row Statistics / LAST 500 grid (2+ closely spaced rows of 6+ evenly sized badges,
+   *   ordered top-to-bottom, left-to-right = newest-first, preserving repeats), OR
+   * - A single horizontal history strip on the live table screen.
+   *
+   * Automatically ignores isolated slider values (e.g. "10"), betting-grid 3-column rows,
+   * and duplicate thin strips sitting far above a Statistics modal header.
+   */
+  fun extractHistorySequence(
+    tokens: List<ParsedPocketToken>,
+    fullRecognizedText: String = "",
+  ): ExtractedHistory {
+    if (tokens.isEmpty()) {
+      return ExtractedHistory(emptyList(), isStatsGrid = isStatisticsText(fullRecognizedText), 0, 0)
+    }
+
+    val statsHint = isStatisticsText(fullRecognizedText)
+    val tightRows = groupTokensIntoRows(tokens, verticalToleranceFactor = 0.65f)
+    val denseRows =
+      tightRows
+        .map { row -> filterConsistentRowTokens(row.sortedBy { it.centerX }) }
+        .filter { it.size >= 6 }
+
+    if (denseRows.size >= 2) {
+      // Cluster dense rows by vertical proximity so a thin top live-strip separated by the
+      // "Statistics / HOT/COLD / LAST 500" header never merges into the grid rows below it.
+      val sortedRows = denseRows.sortedBy { row -> row.map { it.centerY }.average() }
+      val allHeights = sortedRows.flatten().map { it.height }.sorted()
+      val medianH = allHeights[allHeights.size / 2].coerceAtLeast(14f)
+
+      val clusters = mutableListOf<MutableList<List<ParsedPocketToken>>>()
+      for (row in sortedRows) {
+        val rowY = row.map { it.centerY }.average().toFloat()
+        val prevCluster = clusters.lastOrNull()
+        if (prevCluster == null) {
+          clusters.add(mutableListOf(row))
+        } else {
+          val prevRowY = prevCluster.last().map { it.centerY }.average().toFloat()
+          if (kotlin.math.abs(rowY - prevRowY) <= medianH * 3.8f) {
+            prevCluster.add(row)
+          } else {
+            clusters.add(mutableListOf(row))
+          }
+        }
+      }
+
+      val bestCluster =
+        clusters
+          .filter { it.size >= 2 }
+          .maxByOrNull { cluster -> cluster.sumOf { it.size } }
+
+      if (bestCluster != null) {
+        val flattened = bestCluster.flatten()
+        val maxCols = bestCluster.maxOf { it.size }
+        return ExtractedHistory(
+          tokens = flattened,
+          isStatsGrid = true,
+          gridRowCount = bestCluster.size,
+          gridColumnCount = maxCols,
+        )
+      }
+    }
+
+    val strip = extractHistoryStrip(tokens)
+    return ExtractedHistory(
+      tokens = strip,
+      isStatsGrid = statsHint,
+      gridRowCount = if (strip.isEmpty()) 0 else 1,
+      gridColumnCount = strip.size,
+    )
+  }
+
+  /**
+   * Drops rare stray tokens (e.g. a slider edge label) whose height differs sharply from the
+   * row's median badge height.
+   */
+  private fun filterConsistentRowTokens(sortedRow: List<ParsedPocketToken>): List<ParsedPocketToken> {
+    if (sortedRow.size < 4) return sortedRow
+    val heights = sortedRow.map { it.height }.sorted()
+    val medianH = heights[heights.size / 2].coerceAtLeast(12f)
+    return sortedRow.filter { tok -> tok.height in (medianH * 0.55f)..(medianH * 1.65f) }
+  }
+
+  private fun groupTokensIntoRows(
+    tokens: List<ParsedPocketToken>,
+    verticalToleranceFactor: Float,
+  ): List<MutableList<ParsedPocketToken>> {
     val sortedByY = tokens.sortedBy { it.centerY }
     val rows = mutableListOf<MutableList<ParsedPocketToken>>()
     for (tok in sortedByY) {
@@ -138,13 +247,25 @@ object NumberOcrParser {
       } else {
         val avgY = targetRow.map { it.centerY }.average().toFloat()
         val avgH = targetRow.map { it.height }.average().toFloat().coerceAtLeast(16f)
-        if (kotlin.math.abs(tok.centerY - avgY) <= avgH * 0.95f) {
+        if (kotlin.math.abs(tok.centerY - avgY) <= avgH * verticalToleranceFactor) {
           targetRow.add(tok)
         } else {
           rows.add(mutableListOf(tok))
         }
       }
     }
+    return rows
+  }
+
+  /**
+   * Orders detected tokens into the dominant horizontal history strip (newest-first, left-to-right).
+   * Groups tokens by adaptive vertical row band so tiny badges and large banners both sort accurately.
+   */
+  fun extractHistoryStrip(tokens: List<ParsedPocketToken>): List<ParsedPocketToken> {
+    if (tokens.isEmpty()) return emptyList()
+    if (tokens.size == 1) return tokens
+
+    val rows = groupTokensIntoRows(tokens, verticalToleranceFactor = 0.95f)
 
     // Pick the longest coherent row of roughly similar-height badges (the real history strip)
     val bestRow =
@@ -161,7 +282,7 @@ object NumberOcrParser {
             },
           )
         )
-        ?: return sortedByY
+        ?: return tokens.sortedBy { it.centerY }
 
     return bestRow.sortedBy { it.centerX }
   }

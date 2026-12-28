@@ -169,31 +169,54 @@ class WheelRepository(
     sessionId: String,
     newestFirstPocketIds: List<Int>,
     existingOldestFirst: List<SpinObservation>,
+    isStatsGrid: Boolean = false,
   ): Result<Int> =
     try {
       val numericId = sessionId.toLongOrNull() ?: error("Invalid session ID $sessionId")
-      val toAppend =
-        computeNewSpinsToAppend(
+      val merge =
+        computeHistoryMerge(
           newestFirstPocketIds = newestFirstPocketIds,
           existingOldestFirst = existingOldestFirst.map { it.pocketId },
-        ).filter { it in 0..37 }
+          isStatsGrid = isStatsGrid,
+        )
+      val toPrepend = merge.prependOldestFirst.filter { it in 0..37 }
+      val toAppend = merge.appendOldestFirst.filter { it in 0..37 }
 
-      if (toAppend.isEmpty()) {
+      if (toPrepend.isEmpty() && toAppend.isEmpty()) {
         Result.success(0)
       } else {
+        val entities = mutableListOf<SpinRecordEntity>()
         val now = System.currentTimeMillis()
-        val base = (now - toAppend.size * 1000L).coerceAtLeast(1L)
-        val entities =
-          toAppend.mapIndexed { idx, pocketId ->
-            SpinRecordEntity(
-              sessionId = numericId,
-              pocketId = pocketId,
-              direction = SpinDirection.CW.name,
-              timestampMs = base + idx * 1000L,
+        if (toPrepend.isNotEmpty()) {
+          val earliestExistingTs = existingOldestFirst.firstOrNull()?.timestampMs ?: now
+          val prependBase = (earliestExistingTs - toPrepend.size * 1000L).coerceAtLeast(1L)
+          toPrepend.forEachIndexed { idx, pocketId ->
+            entities.add(
+              SpinRecordEntity(
+                sessionId = numericId,
+                pocketId = pocketId,
+                direction = SpinDirection.CW.name,
+                timestampMs = prependBase + idx * 1000L,
+              )
             )
           }
+        }
+        if (toAppend.isNotEmpty()) {
+          val latestExistingTs = existingOldestFirst.lastOrNull()?.timestampMs ?: 0L
+          val appendBase = maxOf(now - toAppend.size * 1000L, latestExistingTs + 1000L).coerceAtLeast(1L)
+          toAppend.forEachIndexed { idx, pocketId ->
+            entities.add(
+              SpinRecordEntity(
+                sessionId = numericId,
+                pocketId = pocketId,
+                direction = SpinDirection.CW.name,
+                timestampMs = appendBase + idx * 1000L,
+              )
+            )
+          }
+        }
         dao.insertSpins(entities)
-        Result.success(toAppend.size)
+        Result.success(entities.size)
       }
     } catch (e: CancellationException) {
       throw e
@@ -268,6 +291,11 @@ class WheelRepository(
       timestampMs = timestampMs,
     )
 
+  data class HistoryMergeResult(
+    val prependOldestFirst: List<Int>,
+    val appendOldestFirst: List<Int>,
+  )
+
   companion object {
     fun computeNewSpinsToAppend(
       newestFirstPocketIds: List<Int>,
@@ -286,6 +314,101 @@ class WheelRepository(
         }
       }
       return candidateOldestFirst
+    }
+
+    /**
+     * Merges a visible history window (newest-first) against existing DB spins (oldest-first).
+     * Handles:
+     * 1) Full containment (top bar subset opened into LAST 500, or re-scanning already-saved rows)
+     * 2) Newer live hits overlapping existing tail (append)
+     * 3) Older scrolled LAST 500 rows overlapping existing head (prepend)
+     * 4) Fuzzy 8-spin anchor alignment across slightly faded scrolled edges
+     * 5) Unrelated older scrolled pages (prepend so the newest spins stay anchored at the end)
+     */
+    fun computeHistoryMerge(
+      newestFirstPocketIds: List<Int>,
+      existingOldestFirst: List<Int>,
+      isStatsGrid: Boolean = false,
+    ): HistoryMergeResult {
+      if (newestFirstPocketIds.isEmpty()) return HistoryMergeResult(emptyList(), emptyList())
+      val candidate = newestFirstPocketIds.reversed()
+      if (existingOldestFirst.isEmpty()) return HistoryMergeResult(emptyList(), candidate)
+
+      // 1a. Existing already contains the entire visible candidate window -> nothing new to add
+      if (findSublistIndex(existingOldestFirst, candidate) >= 0) {
+        return HistoryMergeResult(emptyList(), emptyList())
+      }
+
+      // 1b. Candidate wraps all existing spins (e.g. live 11-spin strip expanded into LAST 500 grid)
+      val existingInsideCandidate = findSublistIndex(candidate, existingOldestFirst)
+      if (existingInsideCandidate >= 0) {
+        return HistoryMergeResult(
+          prependOldestFirst = candidate.subList(0, existingInsideCandidate),
+          appendOldestFirst = candidate.subList(existingInsideCandidate + existingOldestFirst.size, candidate.size),
+        )
+      }
+
+      val maxOverlap = minOf(existingOldestFirst.size, candidate.size)
+      val minExactOverlap = if (isStatsGrid) minOf(6, maxOverlap).coerceAtLeast(3) else 1
+
+      // 2. Live-head overlap: candidate overlaps the newest tail of existing -> append newer spins
+      for (k in maxOverlap downTo minExactOverlap) {
+        if (existingOldestFirst.takeLast(k) == candidate.take(k)) {
+          return HistoryMergeResult(emptyList(), candidate.drop(k))
+        }
+      }
+
+      // 3. Scroll-down backfill: candidate overlaps the oldest head of existing -> prepend older spins
+      val minBackfillOverlap = if (isStatsGrid) minOf(6, maxOverlap).coerceAtLeast(3) else minOf(3, maxOverlap)
+      if (minBackfillOverlap >= 2) {
+        for (k in maxOverlap downTo minBackfillOverlap) {
+          if (candidate.takeLast(k) == existingOldestFirst.take(k)) {
+            return HistoryMergeResult(candidate.dropLast(k), emptyList())
+          }
+        }
+      }
+
+      // 4. Fuzzy 8-spin anchor alignment for faded/semi-transparent scroll boundaries
+      if (isStatsGrid && candidate.size >= 12 && existingOldestFirst.size >= 12) {
+        val anchorLen = 8
+        for (candIdx in (candidate.size - anchorLen) downTo 0) {
+          val anchor = candidate.subList(candIdx, candIdx + anchorLen)
+          val existIdx = findSublistIndex(existingOldestFirst, anchor)
+          if (existIdx >= 0) {
+            val missingBefore = (candIdx - existIdx).coerceAtLeast(0)
+            val missingAfter =
+              ((candidate.size - candIdx) - (existingOldestFirst.size - existIdx)).coerceAtLeast(0)
+            val prepend = if (missingBefore > 0) candidate.subList(0, missingBefore) else emptyList()
+            val append =
+              if (missingAfter > 0) candidate.subList(candidate.size - missingAfter, candidate.size)
+              else emptyList()
+            return HistoryMergeResult(prepend, append)
+          }
+        }
+      }
+
+      // 5. No overlap: scrolled to a non-overlapping older LAST 500 chunk -> prepend older spins
+      return if (isStatsGrid) {
+        HistoryMergeResult(candidate, emptyList())
+      } else {
+        HistoryMergeResult(emptyList(), candidate)
+      }
+    }
+
+    private fun findSublistIndex(haystack: List<Int>, needle: List<Int>): Int {
+      if (needle.isEmpty() || needle.size > haystack.size) return -1
+      val limit = haystack.size - needle.size
+      for (i in 0..limit) {
+        var matched = true
+        for (j in needle.indices) {
+          if (haystack[i + j] != needle[j]) {
+            matched = false
+            break
+          }
+        }
+        if (matched) return i
+      }
+      return -1
     }
   }
 }

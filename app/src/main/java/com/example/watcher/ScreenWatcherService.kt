@@ -118,6 +118,14 @@ class ScreenWatcherService : Service() {
   private var captureDensityDpi: Int = 320
   private var wasInForegroundOnLastTick = false
   private var lastSyncedStrip: List<Int> = emptyList()
+  private var lastSyncedGrid: List<Int> = emptyList()
+  @Volatile private var isViewingStatsGrid = false
+  private var lastOpticalRotorRpm: Double? = null
+  private var lastOpticalBallRpm: Double? = null
+  private var lastOpticalBallLapMs: Double? = null
+  private var lastOpticalDecel: Double = 3.0
+  private var lastOpticalBounces: Int = 0
+  private var lastOpticalMotionAtMs: Long = 0L
   private var lastCapturedCleanFrame: Bitmap? = null
   private var capturedFrameCounter = 0
 
@@ -211,6 +219,8 @@ class ScreenWatcherService : Service() {
     motionAnalyzer.reset()
     clearFrameBuffer()
     lastSyncedStrip = emptyList()
+    lastSyncedGrid = emptyList()
+    isViewingStatsGrid = false
     capturedFrameCounter = 0
     clearLastCleanFrame()
 
@@ -303,9 +313,11 @@ class ScreenWatcherService : Service() {
             ScreenWatcherBus.publishPrediction(snapshot)
             val tilt = TableTiltEstimator.inferFromWheelDistribution(snapshot)
             val currentPhy = ScreenWatcherBus.physics.value
-            if (!currentPhy.isSpinInMotion) {
+            val effectiveInMotion = currentPhy.isSpinInMotion && !isViewingStatsGrid
+            if (!effectiveInMotion) {
               ScreenWatcherBus.publishPhysics(
                 currentPhy.copy(
+                  isSpinInMotion = false,
                   tableTiltDeg = tilt.tiltDeg,
                   tableTiltAzimuthDeg = tilt.azimuthDeg,
                   tableTiltSummary = tilt.summary,
@@ -383,6 +395,8 @@ class ScreenWatcherService : Service() {
               clearFrameBuffer()
               clearLastCleanFrame()
               lastSyncedStrip = emptyList()
+              lastSyncedGrid = emptyList()
+              isViewingStatsGrid = false
               runCatching { imageReader?.acquireLatestImage()?.close() }
               val tilt = TableTiltEstimator.inferFromWheelDistribution(ScreenWatcherBus.latestPrediction.value)
               ScreenWatcherBus.publishPhysics(
@@ -404,6 +418,8 @@ class ScreenWatcherService : Service() {
             clearFrameBuffer()
             clearLastCleanFrame()
             lastSyncedStrip = emptyList()
+            lastSyncedGrid = emptyList()
+            isViewingStatsGrid = false
             delay(450L)
           }
 
@@ -425,19 +441,27 @@ class ScreenWatcherService : Service() {
               val physics =
                 if (freshFrame != null) motionAnalyzer.analyzeFrame(frameToAnalyze, latestSnapshot)
                 else ScreenWatcherBus.physics.value
-              if (freshFrame != null) {
+              if (freshFrame != null && !isViewingStatsGrid) {
                 ScreenWatcherBus.publishPhysics(physics)
+                if (physics.isSpinInMotion && physics.estimatedRotorRpm > 1.0) {
+                  lastOpticalRotorRpm = physics.estimatedRotorRpm
+                  lastOpticalBallRpm = physics.estimatedBallRpm.takeIf { it > 2.0 }
+                  lastOpticalBallLapMs = physics.ballLapMs.takeIf { it > 100.0 }
+                  lastOpticalDecel = physics.ballDecelRpmPerSec.coerceIn(1.2, 18.0)
+                  lastOpticalBounces = physics.spinBounceCount
+                  lastOpticalMotionAtMs = System.currentTimeMillis()
+                }
               }
 
-              // Run OCR on every tick so we catch landed numbers & history strips immediately
+              // Run OCR on every tick so we catch landed numbers, history strips & LAST 500 grids immediately
               runOcrDetectionOnFrame(frameToAnalyze, cfg, physics)
 
               withContext(Dispatchers.Main) {
                 updateUiSurfaces(
                   ScreenWatcherBus.state.value,
-                  latestSnapshot,
+                  ScreenWatcherBus.latestPrediction.value,
                   ScreenWatcherBus.aiState.value,
-                  physics,
+                  ScreenWatcherBus.physics.value,
                 )
               }
             } catch (e: CancellationException) {
@@ -498,7 +522,10 @@ class ScreenWatcherService : Service() {
         )
       val rawTokens = ocrResult.tokens
 
-      val labelsPreview = NumberOcrParser.extractHistoryStrip(rawTokens).take(12).map { it.displayLabel }
+      val extracted =
+        NumberOcrParser.extractHistorySequence(rawTokens, ocrResult.rawTextSnippet)
+      val statsGridVisible = ocrResult.isStatsGrid || extracted.isStatsGrid
+      val labelsPreview = extracted.tokens.take(12).map { it.displayLabel }
       ScreenWatcherBus.updateState {
         it.copy(
           recentRecognizedLabels = labelsPreview,
@@ -508,6 +535,44 @@ class ScreenWatcherService : Service() {
           hasOverlayPermission = Settings.canDrawOverlays(this@ScreenWatcherService),
         )
       }
+
+      if (statsGridVisible) {
+        // Never let scrolling a Statistics / LAST 500 grid trigger a false SPINNING lock
+        isViewingStatsGrid = true
+        motionAnalyzer.reset()
+        val calmPhysics = physics.copy(isSpinInMotion = false)
+        ScreenWatcherBus.publishPhysics(calmPhysics)
+
+        val gridIds = extracted.tokens.map { it.pocketId }.take(500)
+        if (gridIds.size >= 6 && gridIds != lastSyncedGrid) {
+          lastSyncedGrid = gridIds
+          val existingSpins = repository.observeSpinsForSession(activeSession.id).first()
+          val imported =
+            repository
+              .importVisibleHistory(
+                sessionId = activeSession.id,
+                newestFirstPocketIds = gridIds,
+                existingOldestFirst = existingSpins,
+                isStatsGrid = true,
+              )
+              .getOrDefault(0)
+          if (imported > 0) {
+            val latestId = gridIds.first()
+            val latestLabel = GeminiPredictorRepository.formatPocketLabel(latestId)
+            ScreenWatcherBus.updateState { st ->
+              st.copy(
+                autoCaughtCount = st.autoCaughtCount + imported,
+                lastCaughtSpin = AutoCaughtSpin(latestId, latestLabel, System.currentTimeMillis()),
+                statusMessage = "Read +$imported hits from grid · Updated call",
+              )
+            }
+          }
+          lockPreSpinPredictionAfterUpdate(activeSession.id, wheelType, calmPhysics)
+        }
+        return
+      }
+
+      isViewingStatsGrid = false
 
       // Continuously sync any newly visible stabilized history strip (handles partial first reads & repeats)
       val newPocketId = detector.onFrame(rawTokens, cfg.detectionMode)
@@ -521,6 +586,7 @@ class ScreenWatcherService : Service() {
               sessionId = activeSession.id,
               newestFirstPocketIds = stabilizedStrip,
               existingOldestFirst = existingSpins,
+              isStatsGrid = false,
             )
             .getOrDefault(0)
         if (imported > 0) {
@@ -538,8 +604,13 @@ class ScreenWatcherService : Service() {
       }
 
       if (newPocketId != null) {
-        val recordedRpm = physics.estimatedRotorRpm.takeIf { it > 0.5 }
-        val recordedBallLap = physics.ballLapMs.takeIf { it > 100.0 }
+        val recentOpticalValid = System.currentTimeMillis() - lastOpticalMotionAtMs <= 25_000L
+        val recordedRpm =
+          physics.estimatedRotorRpm.takeIf { it > 0.5 }
+            ?: if (recentOpticalValid) lastOpticalRotorRpm else null
+        val recordedBallLap =
+          physics.ballLapMs.takeIf { it > 100.0 }
+            ?: if (recentOpticalValid) lastOpticalBallLapMs else null
         repository.logSpin(
           sessionId = activeSession.id,
           pocketId = newPocketId,
@@ -574,13 +645,28 @@ class ScreenWatcherService : Service() {
     physics: PhysicsTelemetrySnapshot,
   ) {
     val updatedSpins = repository.observeSpinsForSession(sessionId).first()
-    val snapshot =
+    val activeDir = updatedSpins.lastOrNull()?.direction ?: SpinDirection.CW
+    val baseSnapshot =
       RoulettePredictorEngine.analyze(
         wheelType = wheelType,
         spins = updatedSpins,
-        activeDirection = updatedSpins.lastOrNull()?.direction ?: SpinDirection.CW,
+        activeDirection = activeDir,
         includeWalkForward = false,
       )
+    val opticalKinematics =
+      if (!isViewingStatsGrid) buildOpticalKinematicsEstimate(baseSnapshot) else null
+    val snapshot =
+      if (opticalKinematics != null) {
+        RoulettePredictorEngine.analyze(
+          wheelType = wheelType,
+          spins = updatedSpins,
+          activeDirection = activeDir,
+          liveKinematics = opticalKinematics,
+          includeWalkForward = false,
+        )
+      } else {
+        baseSnapshot
+      }
     ScreenWatcherBus.publishPrediction(snapshot)
     val locked =
       GeminiPredictorRepository.computePreSpinMathForecast(
@@ -590,6 +676,54 @@ class ScreenWatcherService : Service() {
         lockForNextSpin = true,
       )
     ScreenWatcherBus.publishAiState(AiForecastState.Ready(locked))
+  }
+
+  /**
+   * Builds a conservative LiveKinematicsEstimate from the most recent optically-observed spin:
+   * combines measured rotor RPM, ball RPM/decel, bounce count scatter, and wheel-plane tilt azimuth.
+   */
+  private fun buildOpticalKinematicsEstimate(
+    baseSnapshot: PredictionSnapshot,
+  ): com.example.engine.LiveKinematicsEstimate? {
+    val isRecent = System.currentTimeMillis() - lastOpticalMotionAtMs <= 30_000L
+    val rotorRpm = lastOpticalRotorRpm?.takeIf { isRecent && it > 2.0 } ?: return null
+    val ballRpm = lastOpticalBallRpm?.takeIf { it > 4.0 } ?: return null
+    if (baseSnapshot.totalSpins < 12) return null
+
+    val n = baseSnapshot.wheelType.pocketCount
+    val tilt = TableTiltEstimator.inferFromWheelDistribution(baseSnapshot)
+    val tiltBiasIdx = ((tilt.azimuthDeg / 360.0) * n) % n
+    val baseIdx = baseSnapshot.recommendedCenter.wheelIndex.toDouble()
+    val effectiveDecel = maxOf(1.8, lastOpticalDecel)
+    val estDropSec = ((ballRpm - 14.0).coerceAtLeast(0.0) / effectiveDecel).coerceIn(0.4, 12.0)
+    val relStep = (((ballRpm + rotorRpm) / 60.0) * estDropSec * n) % n
+
+    // Blend base statistical center, observed speed shift, and wheel-plane tilt azimuth
+    val blendedAngle =
+      if (tilt.tiltDeg >= 0.45) {
+        val tiltRad = (2.0 * Math.PI * tiltBiasIdx) / n
+        val speedRad = (2.0 * Math.PI * ((baseIdx + relStep) % n)) / n
+        val cx = 0.55 * kotlin.math.cos(speedRad) + 0.45 * kotlin.math.cos(tiltRad)
+        val sy = 0.55 * kotlin.math.sin(speedRad) + 0.45 * kotlin.math.sin(tiltRad)
+        (kotlin.math.atan2(sy, cx) + 2.0 * Math.PI) % (2.0 * Math.PI)
+      } else {
+        (2.0 * Math.PI * ((baseIdx + relStep) % n)) / n
+      }
+    val predictedIdx = ((blendedAngle / (2.0 * Math.PI)) * n) % n
+    // More observed deflector/fret bounces genuinely widen expected pocket scatter
+    val bounceScatter = (2.2 + lastOpticalBounces.coerceAtMost(8) * 0.45).coerceIn(2.2, 6.0)
+    val hasStatTilt = baseSnapshot.wheelCircularStats.rayleighPValue < 0.20 || baseSnapshot.pValueSector < 0.20
+    val confidence = if (hasStatTilt) 0.34 else 0.18
+
+    return com.example.engine.LiveKinematicsEstimate(
+      wheelRpm = rotorRpm,
+      ballRpm = ballRpm,
+      ballDecelRpmPerSec = effectiveDecel,
+      estimatedDropSec = estDropSec,
+      predictedWheelIndex = predictedIdx,
+      scatterSigmaPockets = bounceScatter,
+      confidence = confidence,
+    )
   }
 
   private fun pushFrameToRingBuffer(frame: Bitmap) {
@@ -684,7 +818,17 @@ class ScreenWatcherService : Service() {
               isPreSpinTrigger = isPreSpinTrigger,
             )
 
-          // ALWAYS import all visible past hits regardless of motion animation!
+          // ALWAYS import all visible past hits (including multi-row LAST 500 grids) regardless of motion!
+          if (scanResult.isStatsGrid) {
+            isViewingStatsGrid = true
+            motionAnalyzer.reset()
+          }
+          val effectivePhysics =
+            if (scanResult.isStatsGrid) physics.copy(isSpinInMotion = false) else physics
+          if (scanResult.isStatsGrid) {
+            ScreenWatcherBus.publishPhysics(effectivePhysics)
+          }
+
           var addedCount = 0
           if (activeSession != null) {
             if (scanResult.visibleHistoryPocketIds.isNotEmpty()) {
@@ -694,6 +838,7 @@ class ScreenWatcherService : Service() {
                     sessionId = activeSession.id,
                     newestFirstPocketIds = scanResult.visibleHistoryPocketIds,
                     existingOldestFirst = existingSpins,
+                    isStatsGrid = scanResult.isStatsGrid,
                   )
                   .getOrDefault(0)
             } else if (scanResult.latestResultPocketId != null) {
@@ -725,7 +870,7 @@ class ScreenWatcherService : Service() {
             GeminiPredictorRepository.computePreSpinMathForecast(
               snapshot = freshSnapshot,
               recentSpins = updatedSpins,
-              physics = physics,
+              physics = effectivePhysics,
               lockForNextSpin = true,
             )
           ScreenWatcherBus.publishPrediction(freshSnapshot)

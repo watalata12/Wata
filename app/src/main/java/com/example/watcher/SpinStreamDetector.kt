@@ -111,7 +111,11 @@ class SpinStreamDetector(
       return null
     }
 
-    val ordered = NumberOcrParser.extractHistoryStrip(tokens).map { it.pocketId }.take(14)
+    val extracted = NumberOcrParser.extractHistorySequence(tokens)
+    val ordered =
+      extracted.tokens
+        .map { it.pocketId }
+        .take(if (extracted.isStatsGrid) 500 else 14)
     if (ordered.size < 2) {
       stripPendingSeq = null
       stripPendingStreak = 0

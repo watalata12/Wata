@@ -267,4 +267,113 @@ class SpinStreamDetectorTest {
     assertTrue(forecast.isPreSpinCall)
     assertTrue(forecast.isLockedForSpin)
   }
+
+  @Test
+  fun `extractHistorySequence reads full multi-row LAST 500 grid and ignores top bar and slider noise`() {
+    // Modeled directly on the 888 Roulette Statistics -> LAST 500 screenshot (12 columns)
+    val gridRows =
+      listOf(
+        listOf(2, 35, 36, 33, 3, 9, 33, 32, 24, 27, 29, 28),
+        listOf(26, 21, 14, 24, 4, 26, 31, 12, 22, 25, 26, 6),
+        listOf(30, 35, 26, 14, 7, 19, 34, 0, 17, 19, 22, 2),
+        listOf(15, 5, 5, 6, 9, 9, 36, 11, 18, 33, 24, 26),
+        listOf(8, 2, 35, 19, 10, 28, 2, 25, 34, 3, 19, 33),
+        listOf(25, 25, 7, 32, 29, 26, 0, 7, 10, 0, 27, 23),
+      )
+
+    val tokens = mutableListOf<ParsedPocketToken>()
+    // Duplicate thin live strip far above the Statistics modal header (y=190)
+    listOf(2, 35, 36, 33, 3, 9, 33, 32, 24, 27, 29).forEachIndexed { col, id ->
+      tokens.add(ParsedPocketToken(id, id.toString(), 20f + col * 85f, 170f, 36f, 45f + col * 85f, 188f))
+    }
+    // 12x6 LAST 500 grid inside modal (starting y=700, pitch=86px, height=40px)
+    gridRows.forEachIndexed { r, row ->
+      val cy = 700f + r * 86f
+      row.forEachIndexed { col, id ->
+        tokens.add(ParsedPocketToken(id, id.toString(), 30f + col * 85f, cy - 20f, 40f, 55f + col * 85f, cy))
+      }
+    }
+    // Stray slider label "10" far below grid
+    tokens.add(ParsedPocketToken(10, "10", 40f, 1520f, 42f, 65f, 1541f))
+
+    val extracted =
+      NumberOcrParser.extractHistorySequence(
+        tokens = tokens,
+        fullRecognizedText = "Statistics HOT/COLD ADVANCED LAST 500 RECENT ROUNDS 500",
+      )
+
+    assertTrue("Expected multi-row stats grid detection", extracted.isStatsGrid)
+    assertEquals(6, extracted.gridRowCount)
+    assertEquals(12, extracted.gridColumnCount)
+    assertEquals(gridRows.flatten(), extracted.tokens.map { it.pocketId })
+    assertTrue(NumberOcrParser.isStatisticsText("Statistics LAST 500"))
+  }
+
+  @Test
+  fun `bidirectional history merge handles top strip expansion, scroll-down backfill, and faded anchors`() {
+    val row1 = listOf(2, 35, 36, 33, 3, 9, 33, 32, 24, 27, 29, 28)
+    val row2 = listOf(26, 21, 14, 24, 4, 26, 31, 12, 22, 25, 26, 6)
+    val row3 = listOf(15, 5, 5, 6, 9, 9, 36, 11, 18, 33, 24, 26)
+    val row4 = listOf(8, 2, 35, 19, 10, 28, 2, 25, 34, 3, 19, 33)
+    val row5 = listOf(25, 25, 7, 32, 29, 26, 0, 7, 10, 0, 27, 23)
+
+    // Case 1: Live 11-item top strip already saved -> user opens LAST 500 rows 1..3
+    val initialTopStripOldest = listOf(2, 35, 36, 33, 3, 9, 33, 32, 24, 27, 29).reversed()
+    val page1Newest = row1 + row2 + row3
+    val expandMerge =
+      WheelRepository.computeHistoryMerge(
+        newestFirstPocketIds = page1Newest,
+        existingOldestFirst = initialTopStripOldest,
+        isStatsGrid = true,
+      )
+    assertEquals((listOf(28) + row2 + row3).reversed(), expandMerge.prependOldestFirst)
+    assertTrue(expandMerge.appendOldestFirst.isEmpty())
+
+    // Case 2: Re-scanning same page adds zero duplicates
+    val page1Oldest = page1Newest.reversed()
+    val dupMerge =
+      WheelRepository.computeHistoryMerge(
+        newestFirstPocketIds = page1Newest,
+        existingOldestFirst = page1Oldest,
+        isStatsGrid = true,
+      )
+    assertTrue(dupMerge.prependOldestFirst.isEmpty())
+    assertTrue(dupMerge.appendOldestFirst.isEmpty())
+
+    // Case 3: User scrolls DOWN -> row3 overlaps head of existing, rows 4..5 are older
+    val page2Newest = row3 + row4 + row5
+    val scrollMerge =
+      WheelRepository.computeHistoryMerge(
+        newestFirstPocketIds = page2Newest,
+        existingOldestFirst = page1Oldest,
+        isStatsGrid = true,
+      )
+    assertEquals((row4 + row5).reversed(), scrollMerge.prependOldestFirst)
+    assertTrue(scrollMerge.appendOldestFirst.isEmpty())
+
+    // Case 4: Fuzzy anchor when faded top row misses 2 numbers
+    val fadedPage2Newest = row3.drop(2) + row4 + row5
+    val fuzzyMerge =
+      WheelRepository.computeHistoryMerge(
+        newestFirstPocketIds = fadedPage2Newest,
+        existingOldestFirst = page1Oldest,
+        isStatsGrid = true,
+      )
+    assertEquals((row4 + row5).reversed(), fuzzyMerge.prependOldestFirst)
+    assertTrue(fuzzyMerge.appendOldestFirst.isEmpty())
+
+    // Verify full 60-spin combined history yields a real pre-spin forecast
+    val combined = (scrollMerge.prependOldestFirst + page1Oldest).mapIndexed { idx, id ->
+      SpinObservation(idx + 1L, id, SpinDirection.CW, timestampMs = 1_000_000L + idx * 1000L)
+    }
+    val snap = RoulettePredictorEngine.analyze(WheelType.EUROPEAN, combined, SpinDirection.CW)
+    val forecast =
+      GeminiPredictorRepository.computePreSpinMathForecast(
+        snapshot = snap,
+        recentSpins = combined,
+        physics = com.example.watcher.PhysicsTelemetrySnapshot(isSpinInMotion = false),
+      )
+    assertEquals(60, snap.totalSpins)
+    assertTrue(forecast.primaryPocketId in 0..36)
+  }
 }

@@ -158,8 +158,8 @@ object RoulettePredictorEngine {
     // 3. Model 1: Bayesian Dirichlet-Multinomial + Spatial Gaussian Kernel Smoothing
     val bayesianProbs = computeBayesianSpatial(n, rawCounts, totalSpins)
 
-    // 4. Model 2: EWMA Recency Decay
-    val ewmaProbs = computeEwma(wheelType, n, spins)
+    // 4. Model 2: EWMA Recency Decay (smooth arc momentum — never blindly echoes back the last hit)
+    val ewmaProbs = computeEwma(wheelType, n, spins, repeatHits)
 
     // 5. Model 3: Circular-Markov Angular Displacement (round-circle step delta + speed regression)
     val (markovProbs, offsetBins, stepCircular, speedModel, lastStep) =
@@ -438,17 +438,27 @@ object RoulettePredictorEngine {
     return StatisticalMath.normalizeSimplex(blended)
   }
 
-  private fun computeEwma(wheelType: WheelType, n: Int, spins: List<SpinObservation>): DoubleArray {
+  private fun computeEwma(
+    wheelType: WheelType,
+    n: Int,
+    spins: List<SpinObservation>,
+    repeatHits: Int,
+  ): DoubleArray {
     if (spins.isEmpty()) return DoubleArray(n) { 1.0 / n.toDouble() }
-    val weights = DoubleArray(n) { 0.05 } // Laplace floor
+    val weights = DoubleArray(n) { 0.08 } // Smooth Laplace floor
     var decay = 1.0
     for (idx in spins.indices.reversed()) {
       val wheelIdx = WheelGeometry.pocketById(wheelType, spins[idx].pocketId).wheelIndex
-      weights[wheelIdx] += decay
-      val prev = (wheelIdx - 1 + n) % n
-      val next = (wheelIdx + 1) % n
-      weights[prev] += decay * 0.22
-      weights[next] += decay * 0.22
+      val isImmediateLast = idx == spins.lastIndex
+      // When back-to-back repeats are NOT occurring, avoid giving the exact last hit a fake #1 echo spike.
+      // (Its true position is already counted fairly in Bayesian, Fourier, and as the Markov step anchor.)
+      val selfWeight = if (isImmediateLast && repeatHits == 0 && spins.size >= 4) 0.10 else 0.55
+      weights[wheelIdx] += decay * selfWeight
+      for (offset in 1..2) {
+        val k = if (offset == 1) 0.38 else 0.18
+        weights[(wheelIdx - offset + n) % n] += decay * k
+        weights[(wheelIdx + offset) % n] += decay * k
+      }
       decay *= EWMA_DECAY
     }
     return StatisticalMath.normalizeSimplex(weights)
@@ -470,7 +480,7 @@ object RoulettePredictorEngine {
     liveKinematics: LiveKinematicsEstimate?,
   ): MarkovSpeedBundle {
     val offsetCounts = IntArray(n)
-    val offsetScores = DoubleArray(n) { 0.35 } // Laplace prior
+    val offsetScores = DoubleArray(n) { 0.12 } // Balanced Laplace prior so real circle steps emerge cleanly
 
     val stepAngles = mutableListOf<Double>()
     val stepWeights = mutableListOf<Double>()
@@ -645,11 +655,11 @@ object RoulettePredictorEngine {
     val stepSignal = (1.0 - stepRayleighP).coerceIn(0.05, 0.98)
     val statStrength = (0.25 + 0.75 * sampleMaturity) * (0.35 + 0.65 * maxOf(spatialSignal, stepSignal))
 
-    val uniformW = (1.0 - statStrength) * 0.36
-    val bayesW = 0.34 * sampleMaturity + 0.28 * spatialSignal
-    val fourierW = 0.20 * sampleMaturity + 0.24 * spatialSignal
-    val ewmaW = 0.14 * sampleMaturity + 0.10
-    val markovW = 0.22 * sampleMaturity + 0.50 * stepSignal
+    val uniformW = (1.0 - statStrength) * 0.30
+    val bayesW = 0.28 * sampleMaturity + 0.26 * spatialSignal
+    val fourierW = 0.22 * sampleMaturity + 0.24 * spatialSignal
+    val ewmaW = 0.08 * sampleMaturity + 0.04
+    val markovW = 0.28 * sampleMaturity + 0.56 * stepSignal
 
     return if (liveKinematics != null) {
       val liveW = (0.32 + 0.28 * liveKinematics.confidence).coerceIn(0.32, 0.60)

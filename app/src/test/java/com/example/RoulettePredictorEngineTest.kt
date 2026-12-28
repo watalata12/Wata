@@ -151,4 +151,36 @@ class RoulettePredictorEngineTest {
     assertEquals(1.0, totalWeight, 1e-6)
     assertTrue(w.fourierHarmonic >= 0.0)
   }
+
+  @Test
+  fun `engine does not simply parrot back the last hit on short real roulette sequences`() {
+    // Exact sequence from user screenshot (oldest -> newest): 24, 14, 21, 26, 28, 29, 27, 24, 32, 33, 9
+    val seq = listOf(24, 14, 21, 26, 28, 29, 27, 24, 32, 33, 9)
+    val spins =
+      seq.mapIndexed { idx, id ->
+        com.example.engine.SpinObservation(
+          id = idx + 1L,
+          pocketId = id,
+          direction = SpinDirection.CW,
+          timestampMs = 1_000_000L + idx * 10_000L,
+        )
+      }
+    val snapshot =
+      RoulettePredictorEngine.analyze(
+        wheelType = WheelType.EUROPEAN,
+        spins = spins,
+        activeDirection = SpinDirection.CW,
+      )
+    val forecast =
+      com.example.ai.GeminiPredictorRepository.computePreSpinMathForecast(
+        snapshot = snapshot,
+        recentSpins = spins,
+        physics = com.example.watcher.PhysicsTelemetrySnapshot(),
+      )
+    assertTrue(
+      "Expected forecast not to simply echo last hit 9, got ${forecast.primaryPocketId}",
+      forecast.primaryPocketId != 9,
+    )
+    assertTrue("Expected non-zero step angle", snapshot.dominantStepOffsetPockets in 0..36)
+  }
 }

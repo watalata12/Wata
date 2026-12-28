@@ -42,6 +42,7 @@ data class GeminiVisionScanResult(
   val visibleHistoryPocketIds: List<Int>,
   val latestResultPocketId: Int?,
   val forecast: GeminiSpinForecast,
+  val isStatsGrid: Boolean = false,
 )
 
 sealed interface AiForecastState {
@@ -63,8 +64,8 @@ sealed interface AstraTacticianState {
  * Genuine 100% on-device Vision OCR + Circular Mathematics Pre-Spin Solver.
  *
  * Uses NO fake LLM strings, NO dead API key reflection, and NO hardcoded endpoints:
- * - Reads all visible roulette numbers (including repeats) with dual-pass ML Kit OCR
- *   (normal pass + high-contrast upscaled pass for small white-on-colored chips).
+ * - Reads all visible roulette numbers (both single-row strips AND multi-row LAST 500 grids,
+ *   including repeats) with multi-pass ML Kit OCR.
  * - Computes exact wheel-index circular statistics (mean angle mu, von Mises kappa,
  *   Rayleigh p-value), DFT Fourier harmonics (tilt/oval/diamond), CW/CCW angular-step
  *   Markov transitions, and historical RPM-to-offset regression.
@@ -99,37 +100,70 @@ object GeminiPredictorRepository {
   ): GeminiVisionScanResult {
     require(frames.isNotEmpty()) { "At least one screen frame is required." }
 
-    val targetFrame = frames.last()
-    val tokens = runCatching { recognizeTokensDualPass(targetFrame, wheelType) }.getOrDefault(emptyList())
-    val orderedStrip = NumberOcrParser.extractHistoryStrip(tokens)
-    // Newest-first pocket IDs keeping exact order AND back-to-back repeats
-    val historyIds = orderedStrip.map { it.pocketId }.take(20)
-    val latestDetectedId =
-      if (orderedStrip.size >= 2) orderedStrip.first().pocketId
-      else tokens.maxByOrNull { it.height }?.pocketId
-
-    // Properly merge new visible history with existing spins using tail-overlap alignment (never dropping repeats)
     val mergedSpins = existingSpins.toMutableList()
-    if (historyIds.isNotEmpty()) {
-      val toAppend =
-        com.example.data.WheelRepository.computeNewSpinsToAppend(
-          newestFirstPocketIds = historyIds,
-          existingOldestFirst = existingSpins.map { it.pocketId },
-        )
-      val baseTs = System.currentTimeMillis()
-      val dir = existingSpins.lastOrNull()?.direction ?: SpinDirection.CW
-      toAppend.forEachIndexed { idx, id ->
-        mergedSpins.add(
-          SpinObservation(
-            id = baseTs + idx,
-            pocketId = id,
-            direction = dir,
-            timestampMs = baseTs + idx,
+    val allHistoryIdsNewestFirst = mutableListOf<Int>()
+    var anyStatsGrid = false
+    var latestDetectedId: Int? = null
+
+    // Process buffered frames oldest->newest so scrolling + tapping Read captures every visible row
+    for (frame in frames) {
+      val ocrResult =
+        runCatching { recognizeTokensWithDebug(frame, wheelType) }
+          .getOrDefault(OcrScanResult(emptyList(), "", isStatsGrid = false))
+      val extracted =
+        NumberOcrParser.extractHistorySequence(ocrResult.tokens, ocrResult.rawTextSnippet)
+      val frameIsGrid = extracted.isStatsGrid || ocrResult.isStatsGrid
+      if (frameIsGrid) anyStatsGrid = true
+      val orderedTokens = extracted.tokens
+      val frameHistoryIds = orderedTokens.map { it.pocketId }.take(if (frameIsGrid) 500 else 20)
+      val frameLatestId =
+        if (orderedTokens.size >= 2) orderedTokens.first().pocketId
+        else ocrResult.tokens.maxByOrNull { it.height }?.pocketId
+      if (frameLatestId != null) latestDetectedId = frameLatestId
+
+      if (frameHistoryIds.isNotEmpty()) {
+        if (allHistoryIdsNewestFirst.isEmpty() || frameHistoryIds.size >= allHistoryIdsNewestFirst.size) {
+          allHistoryIdsNewestFirst.clear()
+          allHistoryIdsNewestFirst.addAll(frameHistoryIds)
+        }
+        val merge =
+          com.example.data.WheelRepository.computeHistoryMerge(
+            newestFirstPocketIds = frameHistoryIds,
+            existingOldestFirst = mergedSpins.map { it.pocketId },
+            isStatsGrid = frameIsGrid,
           )
-        )
+        val dir = mergedSpins.lastOrNull()?.direction ?: SpinDirection.CW
+        if (merge.prependOldestFirst.isNotEmpty()) {
+          val earliestTs = mergedSpins.firstOrNull()?.timestampMs ?: System.currentTimeMillis()
+          val baseTs = (earliestTs - merge.prependOldestFirst.size * 1000L).coerceAtLeast(1L)
+          val prepended =
+            merge.prependOldestFirst.mapIndexed { idx, id ->
+              SpinObservation(
+                id = -(mergedSpins.size + idx + 1L),
+                pocketId = id,
+                direction = dir,
+                timestampMs = baseTs + idx * 1000L,
+              )
+            }
+          mergedSpins.addAll(0, prepended)
+        }
+        if (merge.appendOldestFirst.isNotEmpty()) {
+          val baseTs = maxOf(System.currentTimeMillis(), (mergedSpins.lastOrNull()?.timestampMs ?: 0L) + 1000L)
+          merge.appendOldestFirst.forEachIndexed { idx, id ->
+            mergedSpins.add(
+              SpinObservation(
+                id = baseTs + idx,
+                pocketId = id,
+                direction = dir,
+                timestampMs = baseTs + idx * 1000L,
+              )
+            )
+          }
+        }
       }
     }
 
+    val effectivePhysics = if (anyStatsGrid) physics.copy(isSpinInMotion = false) else physics
     val snapshot =
       RoulettePredictorEngine.analyze(
         wheelType = wheelType,
@@ -142,14 +176,17 @@ object GeminiPredictorRepository {
       computePreSpinMathForecast(
         snapshot = snapshot,
         recentSpins = mergedSpins,
-        physics = physics,
+        physics = effectivePhysics,
         lockForNextSpin = isPreSpinTrigger,
       )
 
     return GeminiVisionScanResult(
-      visibleHistoryPocketIds = historyIds,
+      visibleHistoryPocketIds =
+        if (mergedSpins.size > existingSpins.size) mergedSpins.map { it.pocketId }.reversed()
+        else allHistoryIdsNewestFirst,
       latestResultPocketId = latestDetectedId,
       forecast = forecast,
+      isStatsGrid = anyStatsGrid,
     )
   }
 
@@ -239,7 +276,20 @@ object GeminiPredictorRepository {
     lockForNextSpin: Boolean = true,
   ): GeminiSpinForecast {
     val wheelType = snapshot.wheelType
-    val top = snapshot.topPockets.firstOrNull()
+    val lastId = recentSpins.lastOrNull()?.pocketId
+    // Never simply parrot back the exact number that just landed unless there is real repeat bias
+    val top =
+      if (
+        lastId != null &&
+          snapshot.repeatHitCount == 0 &&
+          snapshot.pValuePocket >= 0.05 &&
+          snapshot.topPockets.size >= 2 &&
+          snapshot.topPockets.first().pocket.pocketId == lastId
+      ) {
+        snapshot.topPockets.firstOrNull { it.pocket.pocketId != lastId } ?: snapshot.topPockets.first()
+      } else {
+        snapshot.topPockets.firstOrNull()
+      }
     val candidateId = top?.pocket?.pocketId ?: snapshot.recommendedCenter.pocketId
     val primaryPocket = WheelGeometry.pocketById(wheelType, candidateId)
     val primaryLabel = primaryPocket.displayLabel
@@ -302,6 +352,7 @@ object GeminiPredictorRepository {
     val tokens: List<ParsedPocketToken>,
     val rawTextSnippet: String,
     val selfUiBlocked: Boolean = false,
+    val isStatsGrid: Boolean = false,
   )
 
   private data class SingleOcrPassResult(
@@ -355,16 +406,19 @@ object GeminiPredictorRepository {
       bitmap, allowDoubleZero, excludeLeft, excludeTop, excludeRight, excludeBottom, minTopY, scaleX, scaleY
     )
     if (pass1.selfUiBlocked) {
-      return OcrScanResult(emptyList(), "WheelPulse UI (skipped)", selfUiBlocked = true)
+      return OcrScanResult(emptyList(), "WheelPulse UI (skipped)", selfUiBlocked = true, isStatsGrid = false)
     }
 
     var merged = pass1.tokens
     var rawBest = pass1.rawText
+    val statsHeaderDetected = NumberOcrParser.isStatisticsText(rawBest)
 
-    // Upscale 1.5× (up to 1620px wide) + grayscale contrast stretch whenever strip has fewer than 5 badges
-    val strip1 = NumberOcrParser.extractHistoryStrip(merged)
-    if (strip1.size < 5) {
-      val upscaleFactor = if (bitmap.width < 1100) 1.5f else 1.0f
+    // Upscale + grayscale contrast stretch when strip is sparse OR a dense stats grid dropped dark chips
+    val extracted1 = NumberOcrParser.extractHistorySequence(merged, rawBest)
+    val shouldRunPass2 =
+      extracted1.gridColumnCount < 5 || ((statsHeaderDetected || extracted1.isStatsGrid) && merged.size < 145)
+    if (shouldRunPass2) {
+      val upscaleFactor = if (bitmap.width < 1100) 1.5f else 1.25f
       val enhanced = createHighContrastBitmap(bitmap, upscale = upscaleFactor, invert = false)
       try {
         val pass2 = runSingleOcrPass(
@@ -412,12 +466,20 @@ object GeminiPredictorRepository {
       }
     }
 
+    val finalExtracted = NumberOcrParser.extractHistorySequence(merged, rawBest)
+    val isStatsGrid =
+      finalExtracted.isStatsGrid || statsHeaderDetected || NumberOcrParser.isStatisticsText(rawBest)
     val snippet =
       rawBest
         .replace(Regex("\\s+"), " ")
         .trim()
         .take(56)
-    return OcrScanResult(tokens = merged, rawTextSnippet = snippet, selfUiBlocked = false)
+    return OcrScanResult(
+      tokens = merged,
+      rawTextSnippet = snippet,
+      selfUiBlocked = false,
+      isStatsGrid = isStatsGrid,
+    )
   }
 
   private suspend fun runSingleOcrPass(

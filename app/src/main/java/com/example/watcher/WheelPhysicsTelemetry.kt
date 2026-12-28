@@ -192,6 +192,8 @@ class ScreenMotionAnalyzer {
     var innerCount = 0
     var fretZoneDiffSum = 0.0
     var fretZoneCount = 0
+    var edgeDiffSum = 0.0
+    var edgeCount = 0
 
     var outerCos = 0.0
     var outerSin = 0.0
@@ -210,6 +212,11 @@ class ScreenMotionAnalyzer {
         val rNorm = sqrt(dx * dx + dy * dy)
         val diff = abs(luma[y * grid + x] - prev[y * grid + x]) / 255.0
         val angle = atan2(dy, dx)
+
+        if (abs(dx) > 0.78 && abs(dy) < 0.72) {
+          edgeDiffSum += diff
+          edgeCount++
+        }
 
         when {
           rNorm in 0.48..0.95 -> {
@@ -241,9 +248,14 @@ class ScreenMotionAnalyzer {
     val outerEnergy = if (outerCount > 0) (outerDiffSum / outerCount) * 4.8 else 0.0
     val innerEnergy = if (innerCount > 0) (innerDiffSum / innerCount) * 4.8 else 0.0
     val fretEnergy = if (fretZoneCount > 0) (fretZoneDiffSum / fretZoneCount) * 5.2 else 0.0
+    val edgeEnergy = if (edgeCount > 0) (edgeDiffSum / edgeCount) * 4.8 else 0.0
+
+    // Full-screen vertical scroll moves outer margins nearly as hard as the center ring
+    val looksLikeFullScreenScroll = edgeEnergy > 0.08 && innerEnergy > 0.06 && (innerEnergy / edgeEnergy) < 1.55
 
     val instBallRpm =
-      estimateRingRpm(
+      if (looksLikeFullScreenScroll) 0.0
+      else estimateRingRpm(
         energy = outerEnergy,
         wCos = outerCos,
         wSin = outerSin,
@@ -253,7 +265,8 @@ class ScreenMotionAnalyzer {
         maxRpm = 92.0,
       )
     val instRotorRpm =
-      estimateRingRpm(
+      if (looksLikeFullScreenScroll) 0.0
+      else estimateRingRpm(
         energy = innerEnergy,
         wCos = innerCos,
         wSin = innerSin,
@@ -263,31 +276,38 @@ class ScreenMotionAnalyzer {
         maxRpm = 45.0,
       )
 
-    outerEnergyHistory.addLast(outerEnergy.coerceIn(0.0, 1.0))
-    if (outerEnergyHistory.size > 12) outerEnergyHistory.removeFirst()
+    if (looksLikeFullScreenScroll) {
+      outerEnergyHistory.clear()
+      innerEnergyHistory.clear()
+      outerRpmHistory.clear()
+      innerRpmHistory.clear()
+    } else {
+      outerEnergyHistory.addLast(outerEnergy.coerceIn(0.0, 1.0))
+      if (outerEnergyHistory.size > 12) outerEnergyHistory.removeFirst()
 
-    innerEnergyHistory.addLast(innerEnergy.coerceIn(0.0, 1.0))
-    if (innerEnergyHistory.size > 12) innerEnergyHistory.removeFirst()
+      innerEnergyHistory.addLast(innerEnergy.coerceIn(0.0, 1.0))
+      if (innerEnergyHistory.size > 12) innerEnergyHistory.removeFirst()
 
-    outerRpmHistory.addLast(instBallRpm)
-    if (outerRpmHistory.size > 8) outerRpmHistory.removeFirst()
+      outerRpmHistory.addLast(instBallRpm)
+      if (outerRpmHistory.size > 8) outerRpmHistory.removeFirst()
 
-    innerRpmHistory.addLast(instRotorRpm)
-    if (innerRpmHistory.size > 8) innerRpmHistory.removeFirst()
+      innerRpmHistory.addLast(instRotorRpm)
+      if (innerRpmHistory.size > 8) innerRpmHistory.removeFirst()
+    }
 
-    val avgOuter = outerEnergyHistory.average()
-    val avgInner = innerEnergyHistory.average()
-    val recentOuter = outerEnergyHistory.toList().takeLast(4).average()
+    val avgOuter = if (outerEnergyHistory.isEmpty()) 0.0 else outerEnergyHistory.average()
+    val avgInner = if (innerEnergyHistory.isEmpty()) 0.0 else innerEnergyHistory.average()
+    val recentOuter = outerEnergyHistory.toList().takeLast(4).let { if (it.isEmpty()) 0.0 else it.average() }
     val olderOuter = outerEnergyHistory.toList().dropLast(4).ifEmpty { listOf(recentOuter) }.average()
 
-    val ballRpm = outerRpmHistory.toList().takeLast(4).average()
+    val ballRpm = outerRpmHistory.toList().takeLast(4).let { if (it.isEmpty()) 0.0 else it.average() }
     val olderBallRpm = outerRpmHistory.toList().dropLast(4).ifEmpty { listOf(ballRpm) }.average()
-    val rotorRpm = innerRpmHistory.toList().takeLast(4).average()
+    val rotorRpm = innerRpmHistory.toList().takeLast(4).let { if (it.isEmpty()) 0.0 else it.average() }
 
     val decelWindowSec = maxOf(0.5, (outerRpmHistory.size.coerceAtMost(4)) * dtSec)
     val ballDecelRpmPerSec = ((olderBallRpm - ballRpm) / decelWindowSec).coerceIn(-10.0, 25.0)
 
-    val isSpinInMotion = avgOuter > 0.055 || avgInner > 0.045
+    val isSpinInMotion = !looksLikeFullScreenScroll && (avgOuter > 0.055 || avgInner > 0.045)
     if (isSpinInMotion) {
       if (settledFrames >= 3) {
         // Fresh spin began -> reset bounce counter for this new spin
