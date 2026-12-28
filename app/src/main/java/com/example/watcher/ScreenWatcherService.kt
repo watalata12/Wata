@@ -902,24 +902,22 @@ class ScreenWatcherService : Service() {
     val preSpinPick =
       (aiState as? AiForecastState.Ready)?.forecast?.primaryLabel
         ?: snapshot?.topPockets?.firstOrNull()?.pocket?.displayLabel
-        ?: "0"
-    val lockTag = if (physics.isSpinInMotion) "FROZEN MID-SPIN" else "LOCKED PRE-SPIN"
+    val hasSpins = (snapshot?.totalSpins ?: 0) > 0
 
     val title =
-      if (state.isPaused) "WheelPulse Paused · ${state.autoCaughtCount} hits read"
-      else "$lockTag: #$preSpinPick (${snapshot?.totalSpins ?: 0} hits)"
+      when {
+        state.isPaused -> "WheelPulse Paused"
+        !hasSpins -> "WheelPulse Watching"
+        physics.isSpinInMotion -> "SPINNING · #$preSpinPick"
+        else -> "NEXT · #$preSpinPick"
+      }
 
     val body =
-      if (snapshot != null) {
-        String.format(
-          "Angle μ=%.0f° · Step Δ=%d pkts (%.0f°) · %s",
-          snapshot.wheelCircularStats.meanAngleDeg,
-          snapshot.dominantStepOffsetPockets,
-          snapshot.dominantStepAngleDeg,
-          snapshot.biasVerdict.title,
-        )
-      } else {
-        physics.tableTiltSummary
+      when {
+        state.isPaused -> "Tap Resume to keep watching"
+        !hasSpins -> "Reading past hits from screen"
+        physics.isSpinInMotion -> "Locked for this spin"
+        else -> "Ready for next spin"
       }
 
     return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -930,7 +928,7 @@ class ScreenWatcherService : Service() {
       .setOngoing(true)
       .setOnlyAlertOnce(true)
       .setContentIntent(openIntent)
-      .addAction(0, "Read Hits", aiScanIntent)
+      .addAction(0, "Read", aiScanIntent)
       .addAction(
         0,
         if (state.isPaused) getString(R.string.resume_auto_watch) else getString(R.string.pause_auto_watch),

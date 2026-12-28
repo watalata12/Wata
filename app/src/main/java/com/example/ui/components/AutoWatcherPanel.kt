@@ -109,8 +109,8 @@ fun DashboardAutoWatchBanner(
             Text(
               text =
                 when {
-                  isRunning && watcherState.isPaused -> "Auto Watcher Paused"
-                  isRunning -> "Watcher Armed · ${watcherState.autoCaughtCount} caught"
+                  isRunning && watcherState.isPaused -> "Watch Paused"
+                  isRunning -> "Watching Screen"
                   else -> stringResource(R.string.auto_watcher_title)
                 },
               style = MaterialTheme.typography.titleSmall,
@@ -121,14 +121,9 @@ fun DashboardAutoWatchBanner(
             Text(
               text =
                 if (isRunning) {
-                  val last = watcherState.lastCaughtSpin?.displayLabel
-                  if (last != null) {
-                    "Last hit $last · Switch to roulette app for HUD"
-                  } else {
-                    "Switch to Chrome/roulette app — HUD pops up there"
-                  }
+                  "Open your roulette table — 1 number floats there"
                 } else {
-                  stringResource(R.string.auto_watcher_subtitle)
+                  "Reads hit numbers automatically while you play"
                 },
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,

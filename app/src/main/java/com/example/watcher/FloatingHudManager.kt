@@ -10,7 +10,6 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.provider.Settings
-import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -28,15 +27,15 @@ import com.example.engine.WheelType
 import kotlin.math.abs
 
 /**
- * Always-on-top, non-focusable floating pre-spin prediction HUD shown ONLY over external apps.
- * Displays ONE single pre-spin target number, exact ball speed (RPM & decel), bounce count,
- * and inferred roulette table tilt (never phone tilt).
+ * Dyslexia-friendly, single-number floating HUD shown over external roulette apps.
+ * Keeps ALL math hidden under the hood and displays ONLY ONE giant high-contrast number,
+ * plus a 1-word status (READY / SPINNING / WAIT) and simple Read / Stop controls.
  */
 class FloatingHudManager(
   private val context: Context,
   private val onAiScanScreen: () -> Unit,
   private val onTogglePause: () -> Unit,
-  private val onUndoLast: () -> Unit,
+  @Suppress("UNUSED_PARAMETER") private val onUndoLast: () -> Unit,
   private val onStopWatcher: () -> Unit,
 ) {
   private val windowManager = context.getSystemService(WindowManager::class.java)
@@ -44,15 +43,11 @@ class FloatingHudManager(
   private var layoutParams: WindowManager.LayoutParams? = null
   private var isCollapsed = false
 
+  private lateinit var badgeHolder: LinearLayout
   private lateinit var statusView: TextView
-  private lateinit var lastCaughtView: TextView
-  private lateinit var expandedContainer: LinearLayout
-  private lateinit var nextCallBadgeHolder: LinearLayout
-  private lateinit var nextCallTitleView: TextView
-  private lateinit var physicsLineView: TextView
-  private lateinit var tableTiltLineView: TextView
-  private lateinit var aiReasonView: TextView
-  private lateinit var aiScanBtn: TextView
+  private lateinit var colorOrHintView: TextView
+  private lateinit var controlsContainer: LinearLayout
+  private lateinit var readBtn: TextView
   private lateinit var pauseBtn: TextView
   private lateinit var collapseBtn: TextView
 
@@ -81,7 +76,7 @@ class FloatingHudManager(
         gravity = Gravity.TOP or Gravity.START
         x = dp(12)
         val screenH = context.resources.displayMetrics.heightPixels
-        y = (screenH * 0.66f).toInt().coerceAtLeast(dp(120))
+        y = (screenH * 0.68f).toInt().coerceAtLeast(dp(120))
       }
 
     val container = buildHudView(params)
@@ -121,47 +116,58 @@ class FloatingHudManager(
 
   @SuppressLint("ClickableViewAccessibility")
   private fun buildHudView(params: WindowManager.LayoutParams): LinearLayout {
-    val maxWidthPx = (context.resources.displayMetrics.widthPixels * 0.88f).toInt().coerceAtLeast(dp(264))
-
     val card =
       LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(12), dp(10), dp(12), dp(10))
-        minimumWidth = dp(256)
         background =
           GradientDrawable().apply {
-            setColor(Color.parseColor("#F20B1211"))
-            cornerRadius = dp(16).toFloat()
-            setStroke(dp(1), Color.parseColor("#FF22C55E"))
+            setColor(Color.parseColor("#F50B1211"))
+            cornerRadius = dp(20).toFloat()
+            setStroke(dp(2), Color.parseColor("#FF22C55E"))
           }
-        elevation = dp(8).toFloat()
+        elevation = dp(10).toFloat()
       }
 
-    val headerRow =
+    // Top row: drag anywhere here + single giant number badge + 1-word status
+    val mainRow =
       LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
       }
 
+    badgeHolder =
+      LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER
+      }
+
+    val textCol =
+      LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(12), 0, dp(10), 0)
+      }
+
     statusView =
       TextView(context).apply {
         setTextColor(Color.parseColor("#FF22C55E"))
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-        setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
         maxLines = 1
-        text = "● LIVE"
+        text = "READY"
       }
 
-    lastCaughtView =
+    colorOrHintView =
       TextView(context).apply {
-        setTextColor(Color.parseColor("#FFEAB308"))
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-        setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+        setTextColor(Color.WHITE)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
         maxLines = 1
-        ellipsize = TextUtils.TruncateAt.END
-        setPadding(dp(8), 0, dp(8), 0)
-        text = "Watching spin…"
+        text = "Tap Read"
       }
+
+    textCol.addView(statusView)
+    textCol.addView(colorOrHintView)
 
     collapseBtn =
       makeActionPill("–", "#FF1E2D2A", "#FFE6F1EE", compact = true) {
@@ -169,27 +175,17 @@ class FloatingHudManager(
         render()
       }
 
-    val openAppBtn =
-      makeActionPill("↗", "#FF1E2D2A", "#FF22C55E", compact = true) {
-        val intent =
-          Intent(context, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-          }
-        context.startActivity(intent)
-      }
+    mainRow.addView(badgeHolder)
+    mainRow.addView(textCol)
+    mainRow.addView(collapseBtn)
 
-    headerRow.addView(statusView)
-    headerRow.addView(lastCaughtView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-    headerRow.addView(openAppBtn)
-    headerRow.addView(SpacerView(dp(4)))
-    headerRow.addView(collapseBtn)
-
+    // Smooth drag on the main row
     var startX = 0
     var startY = 0
     var touchX = 0f
     var touchY = 0f
     var dragged = false
-    headerRow.setOnTouchListener { _, event ->
+    mainRow.setOnTouchListener { _, event ->
       when (event.actionMasked) {
         MotionEvent.ACTION_DOWN -> {
           startX = params.x
@@ -217,110 +213,37 @@ class FloatingHudManager(
       }
     }
 
-    card.addView(headerRow)
+    card.addView(mainRow)
 
-    expandedContainer =
+    // Simple 1-row controls (collapses away so user can keep ONLY the 1 circle on screen)
+    controlsContainer =
       LinearLayout(context).apply {
-        orientation = LinearLayout.VERTICAL
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
         setPadding(0, dp(8), 0, 0)
       }
 
-    val heroRow =
-      LinearLayout(context).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(10), dp(8), dp(10), dp(8))
-        background =
-          GradientDrawable().apply {
-            setColor(Color.parseColor("#FF12211E"))
-            cornerRadius = dp(12).toFloat()
-            setStroke(dp(1), Color.parseColor("#FFEAB308"))
-          }
-      }
-
-    nextCallBadgeHolder =
-      LinearLayout(context).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER
-      }
-
-    val heroTextCol =
-      LinearLayout(context).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(12), 0, 0, 0)
-      }
-
-    nextCallTitleView =
-      TextView(context).apply {
-        setTextColor(Color.parseColor("#FFEAB308"))
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-        maxLines = 1
-        ellipsize = TextUtils.TruncateAt.END
-        text = "PRE-SPIN CALL"
-      }
-
-    physicsLineView =
-      TextView(context).apply {
-        setTextColor(Color.parseColor("#FF9CB2AD"))
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-        maxLines = 1
-        ellipsize = TextUtils.TruncateAt.END
-        setPadding(0, dp(2), 0, 0)
-        text = "0.0 RPM · 0 bounces"
-      }
-
-    tableTiltLineView =
-      TextView(context).apply {
-        setTextColor(Color.parseColor("#FF4ADE80"))
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-        maxLines = 1
-        ellipsize = TextUtils.TruncateAt.END
-        setPadding(0, dp(1), 0, 0)
-        text = "Table Tilt: Flat"
-      }
-
-    heroTextCol.addView(nextCallTitleView)
-    heroTextCol.addView(physicsLineView)
-    heroTextCol.addView(tableTiltLineView)
-
-    heroRow.addView(nextCallBadgeHolder)
-    heroRow.addView(heroTextCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-    expandedContainer.addView(heroRow)
-
-    aiReasonView =
-      TextView(context).apply {
-        setTextColor(Color.parseColor("#FFE6F1EE"))
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-        maxLines = 2
-        ellipsize = TextUtils.TruncateAt.END
-        setPadding(0, dp(6), 0, dp(8))
-        layoutParams = LinearLayout.LayoutParams(maxWidthPx - dp(24), LinearLayout.LayoutParams.WRAP_CONTENT)
-      }
-    expandedContainer.addView(aiReasonView)
-
-    val actionsRow =
-      LinearLayout(context).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-      }
-
-    aiScanBtn = makeActionPill("Read Hits", "#FF14532D", "#FF4ADE80") { onAiScanScreen() }
-    val undoBtn = makeActionPill("Undo", "#FF1E2D2A", "#FFE6F1EE") { onUndoLast() }
+    readBtn = makeActionPill("Read", "#FF14532D", "#FF4ADE80") { onAiScanScreen() }
     pauseBtn = makeActionPill("Pause", "#FF1E2D2A", "#FFEAB308") { onTogglePause() }
+    val appBtn =
+      makeActionPill("App", "#FF1E2D2A", "#FFE6F1EE") {
+        val intent =
+          Intent(context, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+          }
+        context.startActivity(intent)
+      }
     val stopBtn = makeActionPill("Stop", "#FF3B1219", "#FFF87171") { onStopWatcher() }
 
-    actionsRow.addView(aiScanBtn)
-    actionsRow.addView(SpacerView(dp(5)))
-    actionsRow.addView(undoBtn)
-    actionsRow.addView(SpacerView(dp(5)))
-    actionsRow.addView(pauseBtn)
-    actionsRow.addView(SpacerView(dp(5)))
-    actionsRow.addView(stopBtn)
+    controlsContainer.addView(readBtn)
+    controlsContainer.addView(SpacerView(dp(6)))
+    controlsContainer.addView(pauseBtn)
+    controlsContainer.addView(SpacerView(dp(6)))
+    controlsContainer.addView(appBtn)
+    controlsContainer.addView(SpacerView(dp(6)))
+    controlsContainer.addView(stopBtn)
 
-    expandedContainer.addView(actionsRow)
-    card.addView(expandedContainer)
-
+    card.addView(controlsContainer)
     return card
   }
 
@@ -330,108 +253,90 @@ class FloatingHudManager(
     val ai = latestAiState
     val phy = latestPhysics
 
-    if (state.isPaused) {
-      statusView.text = "⏸ PAUSED"
-      statusView.setTextColor(Color.parseColor("#FFEAB308"))
-    } else if (phy.isSpinInMotion) {
-      statusView.text = "🔒 FROZEN"
-      statusView.setTextColor(Color.parseColor("#FF4ADE80"))
-    } else {
-      statusView.text = "● LOCKED"
-      statusView.setTextColor(Color.parseColor("#FF22C55E"))
-    }
-
-    val caught = state.lastCaughtSpin
-    val totalSpins = snap?.totalSpins ?: 0
-    lastCaughtView.text =
-      when {
-        caught != null -> "Last ${caught.displayLabel} · $totalSpins hits"
-        totalSpins > 0 -> "$totalSpins hits logged"
-        state.framesCaptured == 0 -> "Waiting frame…"
-        state.recentRecognizedLabels.isNotEmpty() -> "Seen ${state.recentRecognizedLabels.take(4).joinToString(",")}"
-        else -> "0 hits (f=${state.framesCaptured})"
-      }
-
-    collapseBtn.text = if (isCollapsed) "+" else "–"
-    expandedContainer.visibility = if (isCollapsed) View.GONE else View.VISIBLE
-    pauseBtn.text = if (state.isPaused) "Resume" else "Pause"
-    aiScanBtn.text = if (ai is AiForecastState.Loading) "Reading…" else "Read Hits"
-
+    val hasSpins = (snap?.totalSpins ?: 0) > 0
     val wheelType = snap?.wheelType ?: WheelType.EUROPEAN
-    val muDeg = snap?.wheelCircularStats?.meanAngleDeg ?: 0.0
-    val stepPkts = snap?.dominantStepOffsetPockets ?: 0
-    val stepDeg = snap?.dominantStepAngleDeg ?: 0.0
-    physicsLineView.text =
-      String.format("Angle μ=%.0f° · Step Δ=%d pkts (%.0f°)", muDeg, stepPkts, stepDeg)
-    tableTiltLineView.text = "Table: ${phy.tableTiltSummary}"
-
-    // STRICT PRE-SPIN LOCK: never jump target mid-spin!
     val targetId =
       when {
         ai is AiForecastState.Ready -> ai.forecast.primaryPocketId
         else -> snap?.topPockets?.firstOrNull()?.pocket?.pocketId ?: snap?.recommendedCenter?.pocketId ?: 0
       }
     val targetPocket = WheelGeometry.pocketById(wheelType, targetId)
-    val topEntry = snap?.pocketPredictionsByIndex?.firstOrNull { it.pocket.pocketId == targetId }
-    val probPct = (topEntry?.ensembleProb ?: (1.0 / wheelType.pocketCount)) * 100.0
-    val lift = topEntry?.liftOverUniform ?: 1.0
-    nextCallBadgeHolder.removeAllViews()
-    nextCallBadgeHolder.addView(createSingleNumberBadge(targetPocket))
 
-    val ocrDiagLine =
-      when {
-        state.recentRecognizedLabels.isNotEmpty() ->
-          "OCR: ${state.recentRecognizedLabels.take(8).joinToString(" · ")}"
-        state.framesCaptured == 0 ->
-          "No screen frames yet — pick Entire Screen when sharing."
-        state.lastOcrRawSnippet.isNotBlank() ->
-          "OCR saw: \"${state.lastOcrRawSnippet.take(36)}\""
-        else ->
-          "Scanning (${state.framesCaptured}f) — no numbers visible yet."
-      }
+    badgeHolder.removeAllViews()
+    badgeHolder.addView(createSingleNumberBadge(targetPocket, hasSpins))
 
-    when (ai) {
-      is AiForecastState.Ready -> {
-        val labelPrefix = if (phy.isSpinInMotion) "FROZEN MID-SPIN" else "PRE-SPIN LOCK"
-        nextCallTitleView.text = String.format("%s: #%s (%.1f%% · %.2f×)", labelPrefix, targetPocket.displayLabel, probPct, lift)
-        aiReasonView.text = if (totalSpins == 0) ocrDiagLine else ai.forecast.reason
+    val isReading = ai is AiForecastState.Loading
+    when {
+      state.isPaused -> {
+        statusView.text = "PAUSED"
+        statusView.setTextColor(Color.parseColor("#FFEAB308"))
       }
-      is AiForecastState.Loading -> {
-        nextCallTitleView.text = "READING BOARD HITS…"
-        aiReasonView.text = "3-pass OCR scanning past numbers & repeats…"
+      isReading -> {
+        statusView.text = "READING"
+        statusView.setTextColor(Color.parseColor("#FFEAB308"))
       }
-      is AiForecastState.Error -> {
-        nextCallTitleView.text = "PRE-SPIN: #${targetPocket.displayLabel}"
-        aiReasonView.text = ai.message
+      !hasSpins -> {
+        statusView.text = "WAITING"
+        statusView.setTextColor(Color.parseColor("#FF9CB2AD"))
       }
-      is AiForecastState.Idle -> {
-        nextCallTitleView.text = "PRE-SPIN: #${targetPocket.displayLabel}"
-        aiReasonView.text = ocrDiagLine
+      phy.isSpinInMotion -> {
+        statusView.text = "SPINNING"
+        statusView.setTextColor(Color.parseColor("#FFEAB308"))
+      }
+      else -> {
+        statusView.text = "READY"
+        statusView.setTextColor(Color.parseColor("#FF22C55E"))
       }
     }
+
+    colorOrHintView.text =
+      when {
+        hasSpins -> targetPocket.color.name
+        state.framesCaptured == 0 -> "Entire screen"
+        else -> "Tap Read"
+      }
+
+    collapseBtn.text = if (isCollapsed) "+" else "–"
+    controlsContainer.visibility = if (isCollapsed) View.GONE else View.VISIBLE
+    pauseBtn.text = if (state.isPaused) "Go" else "Pause"
+    readBtn.text = if (isReading) "..." else "Read"
+
+    // Update border color cleanly for quick peripheral glance
+    (rootView?.background as? GradientDrawable)?.setStroke(
+      dp(2),
+      when {
+        phy.isSpinInMotion || isReading -> Color.parseColor("#FFEAB308")
+        hasSpins -> Color.parseColor("#FF22C55E")
+        else -> Color.parseColor("#FF3B4D49")
+      },
+    )
 
     rootView?.post { updateHudExclusionRect() }
   }
 
-  private fun createSingleNumberBadge(pocket: PocketInfo): TextView {
+  private fun createSingleNumberBadge(pocket: PocketInfo, hasSpins: Boolean): TextView {
     val bgHex =
-      when (pocket.color) {
-        PocketColor.GREEN -> "#FF16A34A"
-        PocketColor.RED -> "#FFDC2626"
-        PocketColor.BLACK -> "#FF18181B"
+      if (!hasSpins) {
+        "#FF24302D"
+      } else {
+        when (pocket.color) {
+          PocketColor.GREEN -> "#FF16A34A"
+          PocketColor.RED -> "#FFDC2626"
+          PocketColor.BLACK -> "#FF18181B"
+        }
       }
     return TextView(context).apply {
-      text = pocket.displayLabel
+      text = if (hasSpins) pocket.displayLabel else "?"
       gravity = Gravity.CENTER
       setTextColor(Color.WHITE)
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-      setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-      layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+      setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+      layoutParams = LinearLayout.LayoutParams(dp(64), dp(64))
       background =
         GradientDrawable().apply {
           shape = GradientDrawable.OVAL
           setColor(Color.parseColor(bgHex))
-          setStroke(dp(2), Color.parseColor("#FFEAB308"))
+          setStroke(dp(3), Color.parseColor(if (hasSpins) "#FFEAB308" else "#FF52635F"))
         }
     }
   }
@@ -448,7 +353,7 @@ class FloatingHudManager(
       gravity = Gravity.CENTER
       maxLines = 1
       setTextColor(Color.parseColor(fgHex))
-      setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
       setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
       minHeight = dp(if (compact) 40 else 44)
       minWidth = dp(if (compact) 40 else 48)
@@ -456,7 +361,7 @@ class FloatingHudManager(
       background =
         GradientDrawable().apply {
           setColor(Color.parseColor(bgHex))
-          cornerRadius = dp(10).toFloat()
+          cornerRadius = dp(12).toFloat()
         }
       setOnClickListener { onClick() }
     }

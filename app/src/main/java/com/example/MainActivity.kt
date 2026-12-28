@@ -334,7 +334,7 @@ fun WheelPulseApp(
         }
       },
       floatingActionButton = {
-        if (uiState.activeTab == AppTab.DASHBOARD || uiState.activeTab == AppTab.ANALYTICS) {
+        if (uiState.activeTab == AppTab.ANALYTICS) {
           ExtendedFloatingActionButton(
             onClick = { onOpenNumberPad(true) },
             icon = { Icon(Icons.Filled.Add, contentDescription = null) },
