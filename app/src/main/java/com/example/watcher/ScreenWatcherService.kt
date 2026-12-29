@@ -126,6 +126,7 @@ class ScreenWatcherService : Service() {
   private var lastOpticalDecel: Double = 3.0
   private var lastOpticalBounces: Int = 0
   private var lastOpticalMotionAtMs: Long = 0L
+  private var wasSpinInMotion = false
   private var lastCapturedCleanFrame: Bitmap? = null
   private var capturedFrameCounter = 0
 
@@ -397,6 +398,11 @@ class ScreenWatcherService : Service() {
               lastSyncedStrip = emptyList()
               lastSyncedGrid = emptyList()
               isViewingStatsGrid = false
+              wasSpinInMotion = false
+              lastOpticalRotorRpm = null
+              lastOpticalBallRpm = null
+              lastOpticalBallLapMs = null
+              lastOpticalBounces = 0
               runCatching { imageReader?.acquireLatestImage()?.close() }
               val tilt = TableTiltEstimator.inferFromWheelDistribution(ScreenWatcherBus.latestPrediction.value)
               ScreenWatcherBus.publishPhysics(
@@ -450,6 +456,13 @@ class ScreenWatcherService : Service() {
                   lastOpticalDecel = physics.ballDecelRpmPerSec.coerceIn(1.2, 18.0)
                   lastOpticalBounces = physics.spinBounceCount
                   lastOpticalMotionAtMs = System.currentTimeMillis()
+                }
+                val spinJustSettled = wasSpinInMotion && !physics.isSpinInMotion
+                wasSpinInMotion = physics.isSpinInMotion
+                if (spinJustSettled) {
+                  repository.observeActiveSession().first()?.let { session ->
+                    lockPreSpinPredictionAfterUpdate(session.id, session.wheelType, physics)
+                  }
                 }
               }
 
