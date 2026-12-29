@@ -258,7 +258,11 @@ class FloatingHudManager(
     val targetId =
       when {
         ai is AiForecastState.Ready -> ai.forecast.primaryPocketId
-        else -> snap?.topPockets?.firstOrNull()?.pocket?.pocketId ?: snap?.recommendedCenter?.pocketId ?: 0
+        else ->
+          snap?.topPockets?.firstOrNull { it.pocket.pocketId != snap.lastPocketId }?.pocket?.pocketId
+            ?: snap?.topPockets?.firstOrNull()?.pocket?.pocketId
+            ?: snap?.recommendedCenter?.pocketId
+            ?: 0
       }
     val targetPocket = WheelGeometry.pocketById(wheelType, targetId)
 

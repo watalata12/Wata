@@ -445,14 +445,15 @@ object RoulettePredictorEngine {
     repeatHits: Int,
   ): DoubleArray {
     if (spins.isEmpty()) return DoubleArray(n) { 1.0 / n.toDouble() }
+    val expectedRepeats = (spins.size - 1).coerceAtLeast(0) / n.toDouble()
+    val hasExcessRepeatBias = repeatHits > expectedRepeats + 2.0 * sqrt(maxOf(1.0, expectedRepeats))
     val weights = DoubleArray(n) { 0.08 } // Smooth Laplace floor
     var decay = 1.0
     for (idx in spins.indices.reversed()) {
       val wheelIdx = WheelGeometry.pocketById(wheelType, spins[idx].pocketId).wheelIndex
       val isImmediateLast = idx == spins.lastIndex
-      // When back-to-back repeats are NOT occurring, avoid giving the exact last hit a fake #1 echo spike.
-      // (Its true position is already counted fairly in Bayesian, Fourier, and as the Markov step anchor.)
-      val selfWeight = if (isImmediateLast && repeatHits == 0 && spins.size >= 4) 0.10 else 0.55
+      // Avoid spiking the exact last hit unless back-to-back repeats actually exceed chance (>2 sigma).
+      val selfWeight = if (isImmediateLast && !hasExcessRepeatBias && spins.size >= 4) 0.10 else 0.55
       weights[wheelIdx] += decay * selfWeight
       for (offset in 1..2) {
         val k = if (offset == 1) 0.38 else 0.18

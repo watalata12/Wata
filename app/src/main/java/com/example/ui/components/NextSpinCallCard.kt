@@ -77,6 +77,7 @@ fun NextSpinCallCard(
   val readyForecast = (aiState as? AiForecastState.Ready)?.forecast
   val primaryPocketId =
     readyForecast?.primaryPocketId
+      ?: snapshot.topPockets.firstOrNull { it.pocket.pocketId != snapshot.lastPocketId }?.pocket?.pocketId
       ?: snapshot.topPockets.firstOrNull()?.pocket?.pocketId
       ?: snapshot.recommendedCenter.pocketId
   val primaryPocket = WheelGeometry.pocketById(snapshot.wheelType, primaryPocketId)
