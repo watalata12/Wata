@@ -15,10 +15,10 @@ enum class ScanRegionPreset(
   val leftFraction: Float,
   val rightFraction: Float,
 ) {
-  FULL_SCREEN("Full Screen", 0.04f, 0.94f, 0.02f, 0.98f),
-  TOP_BANNER("Top Banner", 0.04f, 0.34f, 0.02f, 0.98f),
-  CENTER_ZONE("Center Result", 0.22f, 0.68f, 0.06f, 0.94f),
-  BOTTOM_STRIP("Bottom Strip", 0.62f, 0.94f, 0.02f, 0.98f),
+  FULL_SCREEN("Full Screen", 0.02f, 0.96f, 0.0f, 1.0f),
+  TOP_BANNER("Top Banner", 0.02f, 0.34f, 0.0f, 1.0f),
+  CENTER_ZONE("Center Result", 0.22f, 0.68f, 0.04f, 0.96f),
+  BOTTOM_STRIP("Bottom Strip", 0.62f, 0.96f, 0.0f, 1.0f),
 }
 
 enum class WatcherDetectionMode(

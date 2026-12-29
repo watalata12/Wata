@@ -349,7 +349,12 @@ class WheelRepository(
       }
 
       val maxOverlap = minOf(existingOldestFirst.size, candidate.size)
-      val minExactOverlap = if (isStatsGrid) minOf(6, maxOverlap).coerceAtLeast(3) else 1
+      val minExactOverlap =
+        when {
+          isStatsGrid -> minOf(6, maxOverlap).coerceAtLeast(3)
+          maxOverlap >= 2 -> 2
+          else -> 1
+        }
 
       // 2. Live-head overlap: candidate overlaps the newest tail of existing -> append newer spins
       for (k in maxOverlap downTo minExactOverlap) {
@@ -387,12 +392,44 @@ class WheelRepository(
         }
       }
 
-      // 5. No overlap: scrolled to a non-overlapping older LAST 500 chunk -> prepend older spins
+      // 5. No exact overlap:
+      // - On a scrolled LAST 500 grid, prepend the older non-overlapping chunk.
+      // - On a live table strip, ignore transient 1-chip OCR flickers that closely match the
+      //   recent tail instead of dumping duplicate copies of the same 10 numbers into history!
       return if (isStatsGrid) {
         HistoryMergeResult(candidate, emptyList())
       } else {
-        HistoryMergeResult(emptyList(), candidate)
+        val recentTail = existingOldestFirst.takeLast(maxOf(candidate.size + 4, 14))
+        val isFlickerOfExisting =
+          existingOldestFirst.size >= 3 &&
+            candidate.size >= 3 &&
+            subsequenceMatchRatio(candidate, recentTail) >= 0.55
+        if (isFlickerOfExisting) {
+          HistoryMergeResult(emptyList(), emptyList())
+        } else {
+          HistoryMergeResult(emptyList(), candidate)
+        }
       }
+    }
+
+    private fun subsequenceMatchRatio(candidate: List<Int>, reference: List<Int>): Double {
+      if (candidate.isEmpty() || reference.isEmpty()) return 0.0
+      var refIdx = 0
+      var matched = 0
+      for (tok in candidate) {
+        var found = -1
+        for (j in refIdx until reference.size) {
+          if (reference[j] == tok) {
+            found = j
+            break
+          }
+        }
+        if (found >= 0) {
+          matched++
+          refIdx = found + 1
+        }
+      }
+      return matched.toDouble() / candidate.size.toDouble()
     }
 
     private fun findSublistIndex(haystack: List<Int>, needle: List<Int>): Int {

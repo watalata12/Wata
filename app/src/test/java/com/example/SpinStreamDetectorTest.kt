@@ -376,4 +376,19 @@ class SpinStreamDetectorTest {
     assertEquals(60, snap.totalSpins)
     assertTrue(forecast.primaryPocketId in 0..36)
   }
+
+  @Test
+  fun `live strip flicker dropping one middle chip does not dump duplicate history`() {
+    val existingOldest = listOf(24, 14, 21, 26, 28, 29, 27, 24, 32, 33, 9)
+    // Simulated OCR frame missing middle chip 29
+    val flickeredNewestFirst = listOf(9, 33, 32, 24, 27, 28, 26, 21, 14, 24)
+    val merge =
+      WheelRepository.computeHistoryMerge(
+        newestFirstPocketIds = flickeredNewestFirst,
+        existingOldestFirst = existingOldest,
+        isStatsGrid = false,
+      )
+    assertTrue("Expected zero prepends on flicker", merge.prependOldestFirst.isEmpty())
+    assertTrue("Expected zero duplicate appends on flicker", merge.appendOldestFirst.isEmpty())
+  }
 }

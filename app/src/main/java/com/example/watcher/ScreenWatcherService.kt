@@ -587,36 +587,13 @@ class ScreenWatcherService : Service() {
 
       isViewingStatsGrid = false
 
-      // Continuously sync any newly visible stabilized history strip (handles partial first reads & repeats)
+      // Continuously sync any newly visible stabilized history strip OR log the single new spin — NEVER both!
       val newPocketId = detector.onFrame(rawTokens, cfg.detectionMode)
       val stabilizedStrip = detector.stabilizedHistoryStrip()
-      if (stabilizedStrip != null && stabilizedStrip.size >= 2 && stabilizedStrip != lastSyncedStrip) {
-        lastSyncedStrip = stabilizedStrip
-        val existingSpins = repository.observeSpinsForSession(activeSession.id).first()
-        val imported =
-          repository
-            .importVisibleHistory(
-              sessionId = activeSession.id,
-              newestFirstPocketIds = stabilizedStrip,
-              existingOldestFirst = existingSpins,
-              isStatsGrid = false,
-            )
-            .getOrDefault(0)
-        if (imported > 0) {
-          val latestId = stabilizedStrip.first()
-          val latestLabel = GeminiPredictorRepository.formatPocketLabel(latestId)
-          ScreenWatcherBus.updateState { st ->
-            st.copy(
-              autoCaughtCount = st.autoCaughtCount + imported,
-              lastCaughtSpin = AutoCaughtSpin(latestId, latestLabel, System.currentTimeMillis()),
-              statusMessage = "Imported +$imported past hits · Pre-spin locked",
-            )
-          }
-          lockPreSpinPredictionAfterUpdate(activeSession.id, wheelType, physics)
-        }
-      }
-
       if (newPocketId != null) {
+        if (stabilizedStrip != null && stabilizedStrip.size >= 2) {
+          lastSyncedStrip = stabilizedStrip
+        }
         val recentOpticalValid = System.currentTimeMillis() - lastOpticalMotionAtMs <= 25_000L
         val recordedRpm =
           physics.estimatedRotorRpm.takeIf { it > 0.5 }
@@ -646,6 +623,30 @@ class ScreenWatcherService : Service() {
           )
         }
         lockPreSpinPredictionAfterUpdate(activeSession.id, wheelType, physics)
+      } else if (stabilizedStrip != null && stabilizedStrip.size >= 2 && stabilizedStrip != lastSyncedStrip) {
+        lastSyncedStrip = stabilizedStrip
+        val existingSpins = repository.observeSpinsForSession(activeSession.id).first()
+        val imported =
+          repository
+            .importVisibleHistory(
+              sessionId = activeSession.id,
+              newestFirstPocketIds = stabilizedStrip,
+              existingOldestFirst = existingSpins,
+              isStatsGrid = false,
+            )
+            .getOrDefault(0)
+        if (imported > 0) {
+          val latestId = stabilizedStrip.first()
+          val latestLabel = GeminiPredictorRepository.formatPocketLabel(latestId)
+          ScreenWatcherBus.updateState { st ->
+            st.copy(
+              autoCaughtCount = st.autoCaughtCount + imported,
+              lastCaughtSpin = AutoCaughtSpin(latestId, latestLabel, System.currentTimeMillis()),
+              statusMessage = "Imported +$imported past hits · Pre-spin locked",
+            )
+          }
+          lockPreSpinPredictionAfterUpdate(activeSession.id, wheelType, physics)
+        }
       }
     } finally {
       cropped.recycle()

@@ -416,7 +416,7 @@ object GeminiPredictorRepository {
     // Upscale + grayscale contrast stretch when strip is sparse OR a dense stats grid dropped dark chips
     val extracted1 = NumberOcrParser.extractHistorySequence(merged, rawBest)
     val shouldRunPass2 =
-      extracted1.gridColumnCount < 5 || ((statsHeaderDetected || extracted1.isStatsGrid) && merged.size < 145)
+      extracted1.gridColumnCount < 12 || ((statsHeaderDetected || extracted1.isStatsGrid) && merged.size < 145)
     if (shouldRunPass2) {
       val upscaleFactor = if (bitmap.width < 1100) 1.5f else 1.25f
       val enhanced = createHighContrastBitmap(bitmap, upscale = upscaleFactor, invert = false)
