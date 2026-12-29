@@ -276,23 +276,9 @@ object GeminiPredictorRepository {
     lockForNextSpin: Boolean = true,
   ): GeminiSpinForecast {
     val wheelType = snapshot.wheelType
-    val lastId = recentSpins.lastOrNull()?.pocketId
-    // Never simply parrot back the exact number that just landed unless repeats significantly exceed chance (>2 sigma)
-    val expectedRepeats = (snapshot.totalSpins - 1).coerceAtLeast(0) / wheelType.pocketCount.toDouble()
-    val hasExcessRepeatBias =
-      snapshot.repeatHitCount > expectedRepeats + 2.0 * kotlin.math.sqrt(maxOf(1.0, expectedRepeats))
-    val top =
-      if (
-        lastId != null &&
-          !hasExcessRepeatBias &&
-          snapshot.pValuePocket >= 0.05 &&
-          snapshot.topPockets.size >= 2 &&
-          snapshot.topPockets.first().pocket.pocketId == lastId
-      ) {
-        snapshot.topPockets.firstOrNull { it.pocket.pocketId != lastId } ?: snapshot.topPockets.first()
-      } else {
-        snapshot.topPockets.firstOrNull()
-      }
+    // Single source of truth: respect the engine's exact #1 ranked pocket (EWMA already de-spikes
+    // the immediate last hit when repeats do not exceed random chance).
+    val top = snapshot.topPockets.firstOrNull()
     val candidateId = top?.pocket?.pocketId ?: snapshot.recommendedCenter.pocketId
     val primaryPocket = WheelGeometry.pocketById(wheelType, candidateId)
     val primaryLabel = primaryPocket.displayLabel
